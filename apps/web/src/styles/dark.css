@@ -524,6 +524,13 @@
   color: #817266;
 }
 
+.app-root[data-canvas-theme="dark"] .advanced-toggle {
+  border-color: var(--line);
+  background: #161210;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.04);
+  color: var(--ink);
+}
+
 .app-root[data-canvas-theme="dark"] .field-control:focus,
 .app-root[data-canvas-theme="dark"] .prompt-textarea:focus {
   border-color: #2dd4bf;
@@ -721,6 +728,39 @@
 .app-root[data-canvas-theme="dark"] .reference-preview-card {
   border-color: rgb(45 212 191 / 0.22);
   background: rgb(255 247 237 / 0.05);
+}
+
+.app-root[data-canvas-theme="dark"] .canvas-edit-tools {
+  border-color: rgb(45 212 191 / 0.18);
+  background: rgb(255 247 237 / 0.04);
+}
+
+.app-root[data-canvas-theme="dark"] .canvas-edit-status {
+  border-top-color: rgb(45 212 191 / 0.14);
+}
+
+.app-root[data-canvas-theme="dark"] .canvas-edit-tools__note,
+.app-root[data-canvas-theme="dark"] .canvas-edit-status__flag {
+  background: rgb(255 247 237 / 0.04);
+  color: #fcd34d;
+}
+
+.app-root[data-canvas-theme="dark"] .canvas-edit-status__action:hover,
+.app-root[data-canvas-theme="dark"] .reference-preview-card__remove:hover {
+  border-color: var(--line);
+  background: rgb(45 212 191 / 0.14);
+  color: var(--ink);
+}
+
+.app-root[data-canvas-theme="dark"] .canvas-reference-invite {
+  border-color: rgb(45 212 191 / 0.3);
+  background: rgb(20 184 166 / 0.12);
+  color: #ccfbf1;
+}
+
+.app-root[data-canvas-theme="dark"] .history-status--mask {
+  background: rgb(99 102 241 / 0.2);
+  color: #e0e7ff;
 }
 
 .app-root[data-canvas-theme="dark"] .reference-preview-card__index {

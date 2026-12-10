@@ -12,6 +12,6 @@ services:
       SQLITE_JOURNAL_MODE: ${SQLITE_JOURNAL_MODE:-DELETE}
       SQLITE_LOCKING_MODE: ${SQLITE_LOCKING_MODE:-EXCLUSIVE}
     ports:
-      - "${PORT:-8787}:${PORT:-8787}"
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-8787}:${PORT:-8787}"
     volumes:
       - ./data:/app/data

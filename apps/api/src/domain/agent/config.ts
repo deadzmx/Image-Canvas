@@ -2,9 +2,13 @@ import { eq } from "drizzle-orm";
 import type { AgentLlmConfigView, MaskedSecret, SaveAgentLlmConfigRequest } from "../contracts.js";
 import { db } from "../../infrastructure/database.js";
 import { agentLlmConfigs } from "../../infrastructure/schema.js";
+import { MAX_TIMEOUT_MS } from "../../infrastructure/runtime.js";
 
 const ACTIVE_AGENT_LLM_CONFIG_ID = "active";
-export const DEFAULT_AGENT_LLM_TIMEOUT_MS = 60000;
+/** Reasoning planners routinely run for a minute or more, so the default is generous. */
+export const DEFAULT_AGENT_LLM_TIMEOUT_MS = 180000;
+/** The old default; values still equal to it are treated as "never set" and upgraded. */
+const LEGACY_DEFAULT_AGENT_LLM_TIMEOUT_MS = 60000;
 
 type AgentLlmConfigRow = typeof agentLlmConfigs.$inferSelect;
 
@@ -44,10 +48,12 @@ export function saveAgentLlmConfig(input: SaveAgentLlmConfigRequest): AgentLlmCo
   const existing = getAgentLlmConfigRow();
   const apiKey = resolveApiKeyForSave(input, existing);
   const baseUrl = input.baseUrl.trim();
-  const model = requiredTrimmedString(input.model, "Agent LLM model");
+  // An explicit empty key without preservation means the caller is clearing the saved config.
+  const isClearRequest = input.apiKey === "" && input.preserveApiKey !== true;
+  const model = isClearRequest ? input.model.trim() : requiredTrimmedString(input.model, "Agent LLM model");
   const timeoutMs = requiredPositiveInteger(input.timeoutMs, "Agent LLM timeout");
 
-  if (!apiKey) {
+  if (!apiKey && (!isClearRequest || model)) {
     throw new Error("Agent LLM API key is required.");
   }
 
@@ -159,5 +165,15 @@ function trimToUndefined(value: string | null | undefined): string | undefined {
 }
 
 function validTimeoutMs(value: number | null | undefined): number | undefined {
-  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    return undefined;
+  }
+
+  // Upgrade configs saved with the old 60s default; planning with a reasoning model commonly
+  // takes longer and used to fail with "Request timed out."
+  if (value === LEGACY_DEFAULT_AGENT_LLM_TIMEOUT_MS) {
+    return DEFAULT_AGENT_LLM_TIMEOUT_MS;
+  }
+
+  return Math.min(value, MAX_TIMEOUT_MS);
 }

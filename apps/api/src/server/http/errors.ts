@@ -16,6 +16,8 @@ export type ParseResult<T> =
   | {
       ok: false;
       error: ErrorResponseBody;
+      /** Optional HTTP status for errors that are not plain 400s, such as an oversized body. */
+      status?: 400 | 413;
     };
 
 export function errorResponse(code: string, message: string): ErrorResponseBody {

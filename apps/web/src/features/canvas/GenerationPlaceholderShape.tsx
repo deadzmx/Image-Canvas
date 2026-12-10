@@ -1,29 +1,14 @@
 import { useEffect, useRef } from "react";
-import { BaseBoxShapeUtil, HTMLContainer, RecordProps, T, TLShape } from "tldraw";
+import { BaseBoxShapeUtil, HTMLContainer, RecordProps, T } from "tldraw";
 import { useI18n } from "../../shared/i18n";
+import {
+  GENERATION_PLACEHOLDER_TYPE,
+  type GenerationPlaceholderShape,
+  type GenerationPlaceholderStatus
+} from "./GenerationPlaceholderModel";
 
-export const GENERATION_PLACEHOLDER_TYPE = "generation-placeholder" as const;
-
-export type GenerationPlaceholderStatus = "loading" | "failed";
-
-interface GenerationPlaceholderProps {
-  w: number;
-  h: number;
-  targetWidth: number;
-  targetHeight: number;
-  status: GenerationPlaceholderStatus;
-  error: string;
-  requestId: string;
-  outputIndex: number;
-}
-
-declare module "@tldraw/tlschema" {
-  interface TLGlobalShapePropsMap {
-    [GENERATION_PLACEHOLDER_TYPE]: GenerationPlaceholderProps;
-  }
-}
-
-export type GenerationPlaceholderShape = TLShape<typeof GENERATION_PLACEHOLDER_TYPE>;
+export { GENERATION_PLACEHOLDER_TYPE };
+export type { GenerationPlaceholderShape, GenerationPlaceholderStatus };
 
 function conciseError(message: string, fallback: string): string {
   const trimmed = message.trim() || fallback;

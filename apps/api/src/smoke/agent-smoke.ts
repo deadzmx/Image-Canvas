@@ -46,6 +46,7 @@ async function main(): Promise<void> {
       await smokeAgentWebSocket(port);
       await smokeAgentConversations(app, port, { getAgentConversationContext, saveAgentConversationContext });
       await smokeAgentConfig(app);
+      await smokeAgentPlanExecution(port);
       await smokeAgentSkills(app, { resolveAvailablePlanningSkillLoadout });
     } finally {
       closeAllAgentSessions("agent_smoke_shutdown");
@@ -84,6 +85,28 @@ async function smokeAgentWebSocket(port: number): Promise<void> {
     const pongAfterError = await probe.next();
     expectEventType(pongAfterError, "pong");
     expect(pongAfterError.requestId === "ping-2", "socket remains open after malformed JSON");
+
+    const invalidMessages: unknown[] = [
+      { type: "user_message", requestId: "invalid-text" },
+      { type: "user_message", requestId: "invalid-text", text: "   " },
+      { type: "user_message", requestId: "invalid-text", text: 42 },
+      { type: "user_message", requestId: "invalid-refs", text: "edit this", selectedReferences: "asset-1" },
+      { type: "user_message", requestId: "invalid-refs", text: "edit this", selectedReferences: [{ id: "ref-1" }] },
+      { type: "user_message", requestId: "invalid-refs", text: "edit this", selectedReferences: [{ assetId: 7 }] },
+      { type: "execute_plan", requestId: "invalid-refs", planId: "plan-1", selectedReferences: [null] }
+    ];
+    for (const invalidMessage of invalidMessages) {
+      probe.socket.send(JSON.stringify(invalidMessage));
+      const invalid = await probe.next();
+      expectEventType(invalid, "error");
+      expect(invalid.code === "invalid_agent_message", "malformed client payload returns invalid_agent_message");
+      expect(invalid.recoverable === true, "malformed client payload error is recoverable");
+    }
+
+    probe.socket.send(JSON.stringify({ type: "ping", requestId: "ping-3" }));
+    const pongAfterInvalid = await probe.next();
+    expectEventType(pongAfterInvalid, "pong");
+    expect(pongAfterInvalid.requestId === "ping-3", "socket remains interactive after malformed client payloads");
 
     probe.socket.send(JSON.stringify({ type: "user_message", requestId: "work-1", text: "make an image" }));
     const missingConfig = await probe.next();
@@ -175,6 +198,81 @@ function smokeImplicitContextResolution(
   });
   expect(freshRequest.ok, "fresh generation request does not fail implicit context");
   expect(freshRequest.resolvedOutputs.length === 0, "fresh generation request does not attach previous outputs");
+
+  smokeImplicitContextStandaloneRequests(resolveImplicitAgentContextReferences);
+}
+
+function smokeImplicitContextStandaloneRequests(
+  resolveImplicitAgentContextReferences: typeof import("../domain/agent/websocket-session.js").resolveImplicitAgentContextReferences
+): void {
+  const outputsFor = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      index: index + 1,
+      assetId: `asset-standalone-${index + 1}`,
+      label: `standalone-${index + 1}.png`
+    }));
+  const standaloneRequests = [
+    "Generate a poster image with a bold title",
+    "A birthday poster with a red balloon",
+    "Create 4 images of birthday posters with bold titles",
+    "\u751f\u6210\u4e00\u5f20\u6d77\u62a5\uff0c\u56fe\u4e0a\u52a0\u6807\u9898\u548c\u6587\u6848\u3002",
+    "\u751f\u6210\u4e00\u5f20\u6d77\u62a5\uff0c\u8fd9\u5f20\u6d77\u62a5\u8981\u6709\u6807\u9898"
+  ];
+  for (const count of [2, 1]) {
+    for (const userText of standaloneRequests) {
+      const result = resolveImplicitAgentContextReferences({ userText, previousOutputs: outputsFor(count) });
+      expect(result.ok, `standalone request stays valid with ${count} previous output(s): ${userText}`);
+      expect(
+        result.selectedReferences.length === 0 && result.resolvedOutputs.length === 0,
+        `standalone request does not attach previous outputs with ${count} previous output(s): ${userText}`
+      );
+    }
+  }
+
+  const lastOutput = resolveImplicitAgentContextReferences({
+    userText: "Edit the last image",
+    previousOutputs: outputsFor(3)
+  });
+  expect(lastOutput.ok, "last-image follow-up resolves");
+  expect(lastOutput.resolvedOutputs.length === 1 && lastOutput.resolvedOutputs[0]?.index === 3, "last-image follow-up uses the newest output");
+
+  const secondOutput = resolveImplicitAgentContextReferences({
+    userText: "\u628a\u7b2c 2 \u5f20\u8c03\u4eae\u4e00\u70b9",
+    previousOutputs: outputsFor(3)
+  });
+  expect(secondOutput.ok, "numbered Chinese follow-up resolves without an edit verb");
+  expect(secondOutput.resolvedOutputs.length === 1 && secondOutput.resolvedOutputs[0]?.index === 2, "numbered Chinese follow-up uses the second output");
+
+  // "第N" without an output unit is a version or step number, not a reference to a previous output.
+  const versionNumber = resolveImplicitAgentContextReferences({
+    userText: "\u8c03\u6574\u7b2c2\u7248\u7684\u914d\u8272",
+    previousOutputs: outputsFor(3)
+  });
+  expect(versionNumber.ok && versionNumber.resolvedOutputs.length === 0, "version numbers are not treated as output references");
+
+  const titleEdit = resolveImplicitAgentContextReferences({
+    userText: "Replace the title text on this image",
+    previousOutputs: outputsFor(1)
+  });
+  expect(titleEdit.ok, "title text edit on a single previous output resolves");
+  expect(titleEdit.resolvedOutputs.length === 1, "title text edit attaches the previous output");
+
+  // "overall" must not match the all-outputs target. The request still names an explicit
+  // reference ("this image"), so it follows the same single-output / ambiguous path as
+  // "Make this image text bigger" instead of attaching every previous output.
+  const overallTone = resolveImplicitAgentContextReferences({
+    userText: "Adjust the overall tone of this image",
+    previousOutputs: outputsFor(3)
+  });
+  expect(!overallTone.ok && overallTone.code === "agent_context_reference_ambiguous", "overall no longer matches the all-outputs target");
+  const overallToneSingle = resolveImplicitAgentContextReferences({
+    userText: "Adjust the overall tone of this image",
+    previousOutputs: outputsFor(1)
+  });
+  expect(overallToneSingle.ok && overallToneSingle.resolvedOutputs.length === 1, "single previous output resolves the explicit this-image reference");
+
+  const malformed = resolveImplicitAgentContextReferences({ previousOutputs: outputsFor(2) } as never);
+  expect(malformed.ok && malformed.resolvedOutputs.length === 0, "missing user text does not throw");
 }
 
 async function smokeAgentConversations(
@@ -230,12 +328,104 @@ async function smokeAgentConversations(
     list.body.conversations.some((conversation) => isRecord(conversation) && conversation.id === "agent-conversation-smoke"),
     "Agent conversation list includes saved conversation"
   );
+  expect(list.body.hasMore === false, "Agent conversation list exposes hasMore");
+  expect(list.body.nextCursor === null, "Agent conversation list exposes a null cursor for one page");
 
   const detail = await requestJson(app, "/api/agent-conversations/agent-conversation-smoke");
   expect(detail.response.status === 200, "Agent conversation detail returns 200");
   expect(detail.body.id === "agent-conversation-smoke", "Agent conversation detail returns requested id");
   expect(Array.isArray(detail.body.messages), "Agent conversation detail includes messages");
   expect(!JSON.stringify(detail.body).includes("data:image"), "Agent conversation detail does not expose dataUrl");
+  expect(typeof detail.body.revision === "number" && detail.body.revision === 1, "Agent conversation starts at revision 1");
+
+  const firstRevisionMessages = Array.isArray(detail.body.messages) ? detail.body.messages : [];
+  const staleSave = await requestJson(app, "/api/agent-conversations/agent-conversation-smoke", {
+    method: "PUT",
+    body: {
+      messages: firstRevisionMessages,
+      expectedRevision: 0
+    }
+  });
+  expect(staleSave.response.status === 409, "stale Agent conversation revision returns 409");
+  expect(
+    isRecord(staleSave.body.error) && staleSave.body.error.code === "agent_conversation_conflict",
+    "stale Agent conversation revision keeps a stable conflict code"
+  );
+
+  const nextRevisionSave = await requestJson(app, "/api/agent-conversations/agent-conversation-smoke", {
+    method: "PUT",
+    body: {
+      title: "Saved Agent smoke v2",
+      messages: firstRevisionMessages,
+      expectedRevision: 1
+    }
+  });
+  expect(nextRevisionSave.response.status === 200, "matching Agent conversation revision saves");
+  expect(
+    isRecord(nextRevisionSave.body.conversation) &&
+      typeof nextRevisionSave.body.conversation.revision === "number" &&
+      nextRevisionSave.body.conversation.revision === 2,
+    "Agent conversation revision increments after a transcript save"
+  );
+
+  store.saveAgentConversationContext("agent-conversation-smoke", {
+    previousUserText: "Context write after transcript save",
+    previousOutputs: []
+  });
+  const afterContextSave = await requestJson(app, "/api/agent-conversations/agent-conversation-smoke");
+  expect(afterContextSave.response.status === 200, "Agent conversation can be read after a context-only save");
+  expect(
+    isRecord(afterContextSave.body) && afterContextSave.body.revision === 2,
+    "context-only saves do not bump the transcript revision"
+  );
+
+  const transcriptAfterContext = await requestJson(app, "/api/agent-conversations/agent-conversation-smoke", {
+    method: "PUT",
+    body: {
+      title: "Saved Agent smoke v3",
+      messages: firstRevisionMessages,
+      expectedRevision: 2
+    }
+  });
+  expect(transcriptAfterContext.response.status === 200, "transcript save after a context write returns 200");
+  expect(
+    store.getAgentConversationContext("agent-conversation-smoke")?.previousUserText === "Context write after transcript save",
+    "transcript saves do not overwrite the newer Agent context"
+  );
+
+  const truncated = await requestJson(app, "/api/agent-conversations/agent-conversation-truncate-smoke", {
+    method: "PUT",
+    body: {
+      messages: Array.from({ length: 250 }, (_, index) => ({
+        id: `agent-message-truncate-${index}`,
+        role: "user",
+        content: `Message ${index}`,
+        timestamp
+      })),
+      trace: Array.from({ length: 1005 }, (_, index) => ({
+        id: `agent-trace-truncate-${index}`,
+        timestamp,
+        direction: "server",
+        phase: "planning",
+        eventType: "smoke.trace",
+        label: `Trace ${index}`
+      }))
+    }
+  });
+  expect(truncated.response.status === 200, "oversized Agent conversation save returns 200");
+  const truncatedConversation = isRecord(truncated.body.conversation) ? truncated.body.conversation : {};
+  const truncatedMessages = Array.isArray(truncatedConversation.messages) ? truncatedConversation.messages : [];
+  expect(truncatedMessages.length === 200, "oversized Agent conversation keeps 200 messages");
+  expect(
+    truncatedMessages[0]?.id === "agent-message-truncate-50" && truncatedMessages[199]?.id === "agent-message-truncate-249",
+    "oversized Agent conversation keeps the newest messages"
+  );
+  const truncatedTrace = Array.isArray(truncatedConversation.trace) ? truncatedConversation.trace : [];
+  expect(truncatedTrace.length === 1000, "oversized Agent conversation keeps 1000 trace entries");
+  expect(
+    truncatedTrace[0]?.id === "agent-trace-truncate-5" && truncatedTrace[999]?.id === "agent-trace-truncate-1004",
+    "oversized Agent conversation keeps the newest trace entries"
+  );
 
   store.saveAgentConversationContext("agent-conversation-context-smoke", {
     previousUserText: "Make the previous image warmer.",
@@ -285,6 +475,183 @@ async function smokeAgentConversations(
     expectEventType(connected, "connected");
     expect(connected.conversationId === "agent-conversation-context-smoke", "WebSocket connected event includes conversationId");
     expect(connected.restoredContext === true, "WebSocket restores Agent conversation context");
+  } finally {
+    probe.close();
+  }
+
+  // Zero-message context rows are newer than the transcripts here. Pagination must not stop
+  // after filling the first page inside a batch that also contains older messages.
+  const pagePrefix = "agent-conversation-page-smoke-";
+  const expectedPageIds = new Set(Array.from({ length: 25 }, (_, index) => `${pagePrefix}${index}`));
+  for (let index = 0; index < 25; index += 1) {
+    const pageSave = await requestJson(app, `/api/agent-conversations/${pagePrefix}${index}`, {
+      method: "PUT",
+      body: {
+        title: `Pagination conversation ${index}`,
+        messages: [
+          {
+            id: `agent-message-page-${index}`,
+            role: "user",
+            content: `Pagination prompt ${index}`,
+            timestamp
+          }
+        ]
+      }
+    });
+    expect(pageSave.response.status === 200, "pagination fixture conversation saves");
+  }
+  for (let index = 0; index < 6; index += 1) {
+    store.saveAgentConversationContext(`agent-conversation-empty-page-${index}`, {
+      previousUserText: `Empty context ${index}`,
+      previousOutputs: []
+    });
+  }
+
+  const collectedPageIds = new Set<string>();
+  let pageCursor: string | undefined;
+  for (let page = 0; page < 10; page += 1) {
+    const query = pageCursor
+      ? `/api/agent-conversations?limit=20&cursor=${encodeURIComponent(pageCursor)}`
+      : "/api/agent-conversations?limit=20";
+    const pageResponse = await requestJson(app, query);
+    expect(pageResponse.response.status === 200, "paginated Agent conversation page returns 200");
+    const pageConversations = Array.isArray(pageResponse.body.conversations) ? pageResponse.body.conversations : [];
+    for (const conversation of pageConversations) {
+      if (
+        isRecord(conversation) &&
+        typeof conversation.id === "string" &&
+        conversation.id.startsWith(pagePrefix)
+      ) {
+        collectedPageIds.add(conversation.id);
+      }
+    }
+
+    const nextCursor = typeof pageResponse.body.nextCursor === "string" ? pageResponse.body.nextCursor : undefined;
+    if (pageResponse.body.hasMore !== true || !nextCursor) {
+      break;
+    }
+    pageCursor = nextCursor;
+  }
+
+  expect(
+    collectedPageIds.size === expectedPageIds.size &&
+      [...expectedPageIds].every((id) => collectedPageIds.has(id)),
+    "Agent conversation pagination reaches every transcript past newer context-only rows"
+  );
+}
+
+// Runs after smokeAgentConfig so the Agent LLM gate is open. The plan below can never generate
+// an image: its only reference points at an asset that does not exist, so the job fails while
+// resolving references, before any provider request.
+async function smokeAgentPlanExecution(port: number): Promise<void> {
+  const probe = await openWebSocketProbe(`ws://127.0.0.1:${port}/api/agent/ws`);
+  const collectUntilRunDone = async (): Promise<Record<string, unknown>[]> => {
+    const events: Record<string, unknown>[] = [];
+    for (;;) {
+      const event = await probe.next();
+      events.push(event);
+      if (event.type === "run_done") {
+        return events;
+      }
+    }
+  };
+
+  try {
+    const connected = await probe.next();
+    expectEventType(connected, "connected");
+
+    const timestamp = new Date().toISOString();
+    const plan = (overrides: Record<string, unknown>): Record<string, unknown> => ({
+      schemaVersion: 1,
+      id: "plan-ws-smoke",
+      title: "WebSocket plan smoke",
+      status: "awaiting_confirmation",
+      defaults: {
+        size: { width: 1024, height: 1024 },
+        quality: "auto",
+        outputFormat: "png"
+      },
+      jobs: [
+        {
+          id: "final_image",
+          role: "final_image",
+          prompt: "Create one polished image.",
+          count: 1,
+          references: [],
+          status: "queued",
+          outputs: [],
+          visible: true
+        }
+      ],
+      edges: [],
+      createdBy: "agent",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      ...overrides
+    });
+    const invalidPlans: Array<[string, Record<string, unknown>]> = [
+      ["empty jobs", plan({ jobs: [] })],
+      [
+        "duplicate job ids",
+        plan({
+          jobs: [...(plan({}).jobs as unknown[]), ...(plan({}).jobs as unknown[])]
+        })
+      ],
+      [
+        "edge to an unknown job",
+        plan({
+          edges: [{ fromJobId: "final_image", toJobId: "missing_job" }]
+        })
+      ],
+      [
+        "generated output from an unknown job",
+        plan({
+          jobs: [
+            {
+              ...((plan({}).jobs as Array<Record<string, unknown>>)[0] ?? {}),
+              references: [{ kind: "generated_output", usage: "style", jobId: "missing_job" }]
+            }
+          ]
+        })
+      ]
+    ];
+    for (const [label, invalidPlan] of invalidPlans) {
+      probe.socket.send(JSON.stringify({ type: "execute_plan", requestId: `exec-${label}`, planId: invalidPlan.id, plan: invalidPlan }));
+      const error = await probe.next();
+      expectEventType(error, "error");
+      expect(error.code === "invalid_agent_plan", `invalid plan (${label}) is rejected before execution`);
+      expect(error.recoverable === true, `invalid plan (${label}) error is recoverable`);
+    }
+
+    probe.socket.send(JSON.stringify({ type: "retry_failed", requestId: "exec-unknown", planId: "plan-never-created" }));
+    const unknownPlan = await probe.next();
+    expectEventType(unknownPlan, "error");
+    expect(unknownPlan.code === "unknown_agent_plan", "unknown plan id keeps the unknown_agent_plan code");
+
+    const unexecutablePlan = plan({
+      jobs: [
+        {
+          ...((plan({}).jobs as Array<Record<string, unknown>>)[0] ?? {}),
+          references: [{ kind: "selected_canvas_image", usage: "scene", assetId: "asset-missing-for-smoke" }]
+        }
+      ]
+    });
+    probe.socket.send(
+      JSON.stringify({ type: "execute_plan", requestId: "exec-unavailable-reference", runId: "run-unavailable-reference", planId: unexecutablePlan.id, plan: unexecutablePlan })
+    );
+    const events = await collectUntilRunDone();
+    const runDone = events[events.length - 1];
+    expectEventType(runDone, "run_done");
+    expect(runDone.status !== "succeeded", "a plan whose job cannot resolve its references never reports success");
+    expect(!events.some((event) => event.type === "asset_preview"), "the failed job produces no asset preview");
+    const lastPlanUpdate = [...events].reverse().find((event) => event.type === "plan_updated");
+    const finalJobs = isRecord(lastPlanUpdate) && isRecord(lastPlanUpdate.plan) && Array.isArray(lastPlanUpdate.plan.jobs) ? lastPlanUpdate.plan.jobs : [];
+    expect(finalJobs.length === 1 && isRecord(finalJobs[0]) && finalJobs[0].status !== "succeeded", "the final plan snapshot does not mark the job as succeeded");
+
+    probe.socket.send(JSON.stringify({ type: "ping", requestId: "ping-after-run" }));
+    const pong = await probe.next();
+    expectEventType(pong, "pong");
+    expect(pong.runId === undefined, "the finished run no longer occupies the connection");
   } finally {
     probe.close();
   }
@@ -392,6 +759,18 @@ async function smokeAgentSkills(
   const coreDetail = await requestJson(app, `/api/agent-skills/${String(core.id)}`);
   expect(coreDetail.response.status === 200, "Agent skill detail returns 200");
   expect(isRecord(coreDetail.body.skill) && Array.isArray(coreDetail.body.skill.files), "Agent skill detail includes files");
+
+  const ecommerceDetail = await requestJson(app, `/api/agent-skills/${String(ecommerce.id)}`);
+  expect(ecommerceDetail.response.status === 200, "ecommerce Agent skill detail returns 200");
+  const ecommerceSkillMarkdown = isRecord(ecommerceDetail.body.skill) && Array.isArray(ecommerceDetail.body.skill.files)
+    ? ecommerceDetail.body.skill.files.find((file) => isRecord(file) && file.path === "SKILL.md")
+    : undefined;
+  expect(
+    isRecord(ecommerceSkillMarkdown) &&
+      typeof ecommerceSkillMarkdown.content === "string" &&
+      ecommerceSkillMarkdown.content.startsWith("---\n"),
+    "ecommerce Agent skill SKILL.md starts with parseable frontmatter"
+  );
 
   const disableCore = await requestJson(app, `/api/agent-skills/${String(core.id)}`, {
     method: "PUT",
@@ -540,6 +919,42 @@ async function smokeAgentSkills(
   ));
   expect(rejected.response.status === 400, "invalid Agent skill upload is rejected");
   expect(isRecord(rejected.body.error), "invalid upload returns error body");
+
+  // A highly compressible archive expands far past the skill size limits. The import must stop
+  // inflating as soon as a limit is crossed instead of materialising the whole file first.
+  const bombBytes = zipSync({ "bomb-skill/SKILL.md": new Uint8Array(256 * 1024 * 1024) }, { level: 9 });
+  expect(bombBytes.byteLength < 1024 * 1024, "zip bomb fixture is small while compressed");
+  const rssBefore = process.memoryUsage().rss;
+  const bomb = await requestMultipart(app, "/api/agent-skills/import", formDataWithFile(
+    new File([arrayBufferFromUint8(bombBytes)], "bomb-skill.zip", { type: "application/zip" })
+  ));
+  const rssAfter = process.memoryUsage().rss;
+  expect(bomb.response.status === 400, "oversized zip entry is rejected");
+  expect(isRecord(bomb.body.error) && bomb.body.error.code === "agent_skill_invalid_file", "oversized zip entry keeps the file size error code");
+  expect(rssAfter - rssBefore < 96 * 1024 * 1024, "oversized zip entry is rejected without inflating it into memory");
+
+  // An archive may omit the entry size (streaming writers do), so the bytes actually produced
+  // are counted as well. The fixture rewrites a 2 MB entry to carry a data descriptor instead
+  // of a declared size.
+  const undeclared = await requestMultipart(app, "/api/agent-skills/import", formDataWithFile(
+    new File([arrayBufferFromUint8(zipWithUndeclaredEntrySize(new TextEncoder().encode(" ".repeat(2 * 1024 * 1024))))], "undeclared-skill.zip", {
+      type: "application/zip"
+    })
+  ));
+  expect(undeclared.response.status === 400, "oversized zip entry without a declared size is rejected");
+  expect(
+    isRecord(undeclared.body.error) && undeclared.body.error.code === "agent_skill_invalid_file",
+    "oversized undeclared zip entry keeps the file size error code"
+  );
+
+  const notAZip = await requestMultipart(app, "/api/agent-skills/import", formDataWithFile(
+    new File(["this is not a zip archive"], "not-a-skill.zip", { type: "application/zip" })
+  ));
+  expect(notAZip.response.status === 400, "unreadable zip is rejected");
+  expect(
+    isRecord(notAZip.body.error) && notAZip.body.error.code === "agent_skill_import_failed",
+    "unreadable zip keeps the import error code"
+  );
 }
 
 async function requestJson(
@@ -579,6 +994,23 @@ function formDataWithFile(file: File): FormData {
 
 function arrayBufferFromUint8(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+// Rewrites a single-entry zip so its local header declares no sizes and the entry is followed by
+// a data descriptor, which is how streaming zip writers emit files of unknown length.
+function zipWithUndeclaredEntrySize(content: Uint8Array): Uint8Array {
+  const zipped = Buffer.from(zipSync({ "undeclared-skill/SKILL.md": content }));
+  const nameLength = (zipped[26] ?? 0) | ((zipped[27] ?? 0) << 8);
+  const extraLength = (zipped[28] ?? 0) | ((zipped[29] ?? 0) << 8);
+  const dataEnd = 30 + nameLength + extraLength + zipped.readUInt32LE(18);
+  const descriptor = Buffer.alloc(16);
+  descriptor.writeUInt32LE(0x08074b50, 0);
+  zipped.copy(descriptor, 4, 14, 18);
+  zipped.copy(descriptor, 8, 18, 26);
+  const rewritten = Buffer.concat([zipped.subarray(0, dataEnd), descriptor, zipped.subarray(dataEnd)]);
+  rewritten[6] = (rewritten[6] ?? 0) | 0x08;
+  rewritten.fill(0, 18, 26);
+  return new Uint8Array(rewritten);
 }
 
 async function openWebSocketProbe(url: string): Promise<WebSocketProbe> {

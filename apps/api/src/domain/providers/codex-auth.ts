@@ -14,6 +14,7 @@ import {
 } from "./codex-auth-utils.js";
 import { db } from "../../infrastructure/database.js";
 import { ProviderError } from "../../infrastructure/providers/image-provider.js";
+import { parseEnvTimeoutMs } from "../../infrastructure/runtime.js";
 import { getProviderConfig } from "./provider-config.js";
 import { codexOAuthTokens } from "../../infrastructure/schema.js";
 
@@ -152,7 +153,7 @@ export async function getValidCodexSession(signal?: AbortSignal): Promise<CodexA
     return undefined;
   }
 
-  const sessionRow = shouldRefreshCodexToken(row) ? await refreshCodexToken(row, signal) : row;
+  const sessionRow = shouldRefreshCodexToken(row) ? await sharedCodexTokenRefresh(signal) : row;
   if (!hasUsableTokenMaterial(sessionRow)) {
     return undefined;
   }
@@ -162,6 +163,41 @@ export async function getValidCodexSession(signal?: AbortSignal): Promise<CodexA
     accountId: sessionRow.accountId ?? undefined,
     expiresAt: sessionRow.expiresAt ?? undefined
   };
+}
+
+// Concurrent callers share one in-flight refresh so the same refresh_token is not spent twice.
+let inProgressCodexRefresh: Promise<CodexTokenRow | undefined> | undefined;
+
+async function sharedCodexTokenRefresh(signal?: AbortSignal): Promise<CodexTokenRow | undefined> {
+  if (!inProgressCodexRefresh) {
+    inProgressCodexRefresh = refreshCodexToken(getCodexTokenRow())
+      .finally(() => {
+        inProgressCodexRefresh = undefined;
+      });
+  }
+
+  // The shared refresh keeps running for other callers; only this caller stops waiting.
+  return waitForCodexRefresh(inProgressCodexRefresh, signal);
+}
+
+function waitForCodexRefresh(refresh: Promise<CodexTokenRow | undefined>, signal?: AbortSignal): Promise<CodexTokenRow | undefined> {
+  if (!signal) {
+    return refresh;
+  }
+
+  return new Promise((resolve, reject) => {
+    const abort = (): void => {
+      reject(fetchFailureToProviderError(new DOMException("The operation was aborted.", "AbortError"), "Codex 登录刷新失败，请稍后重试。"));
+    };
+
+    if (signal.aborted) {
+      abort();
+      return;
+    }
+
+    signal.addEventListener("abort", abort, { once: true });
+    refresh.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
 }
 
 function getCodexTokenRow(): CodexTokenRow | undefined {
@@ -226,13 +262,17 @@ function storeCodexTokens(payload: unknown, fallback?: CodexTokenRow): CodexToke
   return row;
 }
 
-async function refreshCodexToken(row: CodexTokenRow, signal?: AbortSignal): Promise<CodexTokenRow | undefined> {
+async function refreshCodexToken(row: CodexTokenRow | undefined): Promise<CodexTokenRow | undefined> {
+  if (!row) {
+    return undefined;
+  }
+
   if (!row.refreshToken) {
     markCodexSessionUnavailable("missing_refresh_token");
     return undefined;
   }
 
-  const timeout = timeoutSignal(signal, authTimeoutMs());
+  const timeout = timeoutSignal(undefined, authTimeoutMs());
   const response = await fetch(getCodexRefreshTokenURL(), {
     method: "POST",
     headers: {
@@ -261,6 +301,12 @@ async function refreshCodexToken(row: CodexTokenRow, signal?: AbortSignal): Prom
   }
 
   const payload = await response.json().catch(() => undefined);
+  // Do not resurrect or overwrite tokens that were logged out or replaced while the request was in flight.
+  const currentRow = getCodexTokenRow();
+  if (!currentRow || currentRow.refreshToken !== row.refreshToken) {
+    return currentRow;
+  }
+
   return storeCodexTokens(payload, row);
 }
 
@@ -394,8 +440,7 @@ function getCodexRefreshTokenURL(): string {
 }
 
 function authTimeoutMs(): number {
-  const parsed = Number.parseInt(process.env.CODEX_AUTH_TIMEOUT_MS ?? "", 10);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_CODEX_AUTH_TIMEOUT_MS;
+  return parseEnvTimeoutMs(process.env.CODEX_AUTH_TIMEOUT_MS, DEFAULT_CODEX_AUTH_TIMEOUT_MS);
 }
 
 function providerHttpStatus(status: number | undefined): number {

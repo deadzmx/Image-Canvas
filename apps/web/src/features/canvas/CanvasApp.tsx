@@ -8,6 +8,8 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   CircleStop,
   Cloud,
   Copy,
@@ -21,6 +23,8 @@ import {
   LogOut,
   MapPin,
   MessageCirclePlus,
+  Paintbrush,
+  PenLine,
   RotateCcw,
   Search,
   Send,
@@ -32,49 +36,62 @@ import {
   X,
   XCircle
 } from "lucide-react";
-import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { lazy, Suspense, useCallback, createContext, useContext, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import {
-  DefaultSnapIndicator,
-  Tldraw,
+  areCanvasEditShapeIdsEqual,
+  collectCanvasEditShapeIds,
+  collectCanvasMarkupShapes,
+  collectCanvasMaskStrokes,
+  exportCanvasMarkupComposite,
+  exportCanvasMask,
+  GENERATION_MARKUP_META_KEY,
+  GENERATION_MARKUP_TARGET_META_KEY,
+  GENERATION_MASK_META_KEY,
+  GENERATION_MASK_TARGET_META_KEY,
+  isCanvasEditUnsupported,
+  isGenerationMaskShape,
+  type CanvasEditShapeIds
+} from "./canvasEditShapes";
+import type { MaskEditorSaveResult } from "../edit/MaskEditorDialog";
+import type { SketchBoardSaveResult } from "../edit/SketchBoardDialog";
+import { loadImage } from "../edit/imageEditGeometry";
+import { loadEditDrafts, removeEditDraft as removeStoredEditDraft, saveEditDraft } from "../edit/draftStore";
+import { CanvasEditTools, type CanvasEditSource, type ImageEditorKind } from "./CanvasEditTools";
+import { loadProjectDraft, removeProjectDraft, saveProjectDraft } from "./projectDraftStore";
+import type { CanvasStageHelpers } from "./CanvasStage";
+import {
   type Editor,
   type TLAsset,
-  type TLAssetContext,
   type TLAssetId,
-  type TLAssetStore,
   type TLEditorSnapshot,
   type TLImageShape,
-  type TLShapePartial,
+  type TLShape,
   type TLShapeId,
-  type TLStoreSnapshot,
-  type TLComponents,
-  type TldrawOptions,
-  type TLUserPreferences,
-  type TLSnapIndicatorProps,
-  useIsDarkMode,
-  useEditor,
-  useTldrawUser,
-  useValue
+  type TLShapePartial,
+  type TLStoreSnapshot
 } from "tldraw";
 import {
+  GENERATED_ASSET_INITIAL_PREVIEW_WIDTH,
+  getImageSourceUrl,
+  getLocalAssetId,
+  initialCanvasPreviewWidths,
+  rememberAssetMetadata
+} from "./canvasAssetRuntime";
+import {
   GENERATION_PLACEHOLDER_TYPE,
-  GenerationPlaceholderShapeUtil,
   type GenerationPlaceholderShape
-} from "./GenerationPlaceholderShape";
+} from "./GenerationPlaceholderModel";
 import {
   AGENT_PLAN_NODE_TYPE,
-  AgentPlanNodeShapeUtil,
   hasFailedPlanJob,
   isAgentPlanNodeShape,
   isGenerationPlan,
   summarizeGenerationPlanOutputs
-} from "../agent/AgentPlanNodeShape";
-import { AgentSkillDialog } from "../agent/AgentSkillDialog";
-import { HomePage } from "../home/HomePage";
-import { ProviderConfigDialog } from "../provider-config/ProviderConfigDialog";
+} from "../agent/AgentPlanNodeModel";
 import {
   CUSTOM_SIZE_PRESET_ID,
-  GENERATION_COUNTS,
+  MAX_GENERATION_COUNT,
   IMAGE_SIZE_MULTIPLE,
   IMAGE_QUALITIES,
   MAX_AGENT_SELECTED_REFERENCES,
@@ -101,7 +118,6 @@ import {
   type AgentThinkingType,
   type AgentTraceEntry,
   type AuthStatusResponse,
-  type AssetMetadataResponse,
   type CloudStorageProvider,
   type CodexDevicePollResponse,
   type CodexDeviceStartResponse,
@@ -124,7 +140,6 @@ import {
   type PromptFavoriteItem,
   type PromptPoolItem,
   type ReferenceImageInput,
-  type ResolutionTier,
   type SaveStorageConfigRequest,
   type S3EndpointMode,
   type SizePreset,
@@ -153,44 +168,229 @@ const AGENT_TRACE_MAX_STRING_LENGTH = 120_000;
 const AGENT_TRACE_DEBUG_ENABLED = import.meta.env.VITE_AGENT_TRACE_DEBUG !== "false";
 const HISTORY_COLLAPSED_LIMIT = 3;
 const MAX_REFERENCE_IMAGE_BYTES = 50 * 1024 * 1024;
+const SUPPORTED_REFERENCE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
+const MAX_AGENT_REFERENCE_DATA_BYTES = 24 * 1024 * 1024;
+// The server already has local canvas assets; a tiny placeholder keeps the API shape valid
+// without sending the full image over JSON.
+const LOCAL_REFERENCE_PLACEHOLDER_DATA_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const AGENT_VISION_MAX_EDGE = 2048;
 const MOBILE_DRAWER_MEDIA_QUERY = "(max-width: 1023px)";
 const PROMPT_POOL_CANVAS_HANDOFF_QUERY_PARAM = "poolPromptHandoff";
 const PROMPT_POOL_CANVAS_HANDOFF_STORAGE_PREFIX = "gpt-image-canvas.prompt-pool-handoff.";
 const PROMPT_POOL_CANVAS_HANDOFF_TTL_MS = 5 * 60 * 1000;
-const ASSET_PREVIEW_WIDTHS = [256, 512, 1024, 2048] as const;
-type AssetPreviewWidth = (typeof ASSET_PREVIEW_WIDTHS)[number];
-const GENERATED_ASSET_INITIAL_PREVIEW_WIDTH: AssetPreviewWidth = 2048;
-const SUPPORTED_REFERENCE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
-const initialCanvasPreviewWidths = new Map<string, AssetPreviewWidth>();
-const assetMetadataCache = new Map<string, ImageSize>();
-const assetMetadataRequests = new Map<string, Promise<ImageSize | undefined>>();
-const RESOLUTION_BADGE_BASE_OFFSET = 7;
-const RESOLUTION_BADGE_MIN_SCALE = 0.52;
-const RESOLUTION_BADGE_SMALL_IMAGE_SIDE = 32;
-const RESOLUTION_BADGE_FULL_SIZE_IMAGE_SIDE = 220;
-const CANVAS_DEFAULT_SNAP_MODE = true;
-const shapeUtils = [GenerationPlaceholderShapeUtil, AgentPlanNodeShapeUtil];
-const tldrawOptions = {
-  debouncedZoomThreshold: 80
-} satisfies Partial<TldrawOptions>;
-const TLDRAW_LICENSE_KEY = import.meta.env.VITE_TLDRAW_LICENSE_KEY?.trim() || undefined;
-const TLDRAW_USER_ID = "gpt-image-canvas-local-user";
+const AGENT_IMAGE_TEXT_MODE_STORAGE_KEY = "gpt-image-canvas.agent-image-text-mode";
+const AGENT_CONVERSATION_STORAGE_KEY = "gpt-image-canvas.agent-conversation";
+const AGENT_ACTIVE_RUN_STORAGE_KEY = "gpt-image-canvas.agent-active-run";
+const AGENT_RECOVERABLE_RUN_STORAGE_KEY = "gpt-image-canvas.agent-recoverable-run";
+const AGENT_CONVERSATION_RECOVERY_KEY = "gpt-image-canvas.agent-conversation-recovery";
+const AGENT_RECOVERABLE_RUN_TTL_MS = 15 * 60 * 1000;
+const AGENT_CONVERSATION_RECOVERY_TTL_MS = 24 * 60 * 60 * 1000;
+const AGENT_ID_PATTERN = /^[a-zA-Z0-9:_-]{1,160}$/u;
 
-function tldrawLocaleForLocale(locale: Locale): NonNullable<TLUserPreferences["locale"]> {
-  return locale === "zh-CN" ? "zh-cn" : "en";
+interface StoredAgentRunSession {
+  runId: string;
+  connectionId?: string;
 }
 
-function localeForTldrawLocale(locale: TLUserPreferences["locale"]): Locale | undefined {
-  if (locale === "zh-cn") {
-    return "zh-CN";
-  }
-
-  if (locale === "en") {
-    return "en";
-  }
-
-  return undefined;
+interface RecoverableAgentRun extends StoredAgentRunSession {
+  conversationId?: string;
+  savedAt: number;
 }
+
+interface AgentConversationRecovery {
+  conversationId: string;
+  messages: AgentConversationMessage[];
+  savedAt: number;
+}
+
+function readStoredAgentConversationId(): string | null {
+  try {
+    // Per-tab storage: refresh restores the chat, but a new tab does not adopt another tab's
+    // live plan state (which could leave a card "running" with no socket in this tab).
+    const value = window.sessionStorage.getItem(AGENT_CONVERSATION_STORAGE_KEY)?.trim();
+    return value && AGENT_ID_PATTERN.test(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredAgentConversationId(conversationId: string | null): void {
+  try {
+    if (conversationId) {
+      window.sessionStorage.setItem(AGENT_CONVERSATION_STORAGE_KEY, conversationId);
+    } else {
+      window.sessionStorage.removeItem(AGENT_CONVERSATION_STORAGE_KEY);
+    }
+  } catch {
+    // Storage is best effort; the in-memory conversation still works.
+  }
+}
+
+function readStoredAgentRunSession(): StoredAgentRunSession | null {
+  try {
+    const raw = window.sessionStorage.getItem(AGENT_ACTIVE_RUN_STORAGE_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed) || typeof parsed.runId !== "string" || !AGENT_ID_PATTERN.test(parsed.runId)) {
+      return null;
+    }
+    return {
+      runId: parsed.runId,
+      connectionId:
+        typeof parsed.connectionId === "string" && AGENT_ID_PATTERN.test(parsed.connectionId)
+          ? parsed.connectionId
+          : undefined
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredAgentRunSession(session: StoredAgentRunSession | null): void {
+  try {
+    if (!session) {
+      window.sessionStorage.removeItem(AGENT_ACTIVE_RUN_STORAGE_KEY);
+      return;
+    }
+    window.sessionStorage.setItem(
+      AGENT_ACTIVE_RUN_STORAGE_KEY,
+      JSON.stringify({ runId: session.runId, connectionId: session.connectionId })
+    );
+  } catch {
+    // Storage is best effort; reconnect still works while this tab stays open.
+  }
+}
+
+function readRecoverableAgentRun(): RecoverableAgentRun | null {
+  try {
+    const raw = window.localStorage.getItem(AGENT_RECOVERABLE_RUN_STORAGE_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      !isRecord(parsed) ||
+      typeof parsed.runId !== "string" ||
+      !AGENT_ID_PATTERN.test(parsed.runId) ||
+      typeof parsed.savedAt !== "number" ||
+      Date.now() - parsed.savedAt > AGENT_RECOVERABLE_RUN_TTL_MS
+    ) {
+      window.localStorage.removeItem(AGENT_RECOVERABLE_RUN_STORAGE_KEY);
+      return null;
+    }
+
+    return {
+      runId: parsed.runId,
+      savedAt: parsed.savedAt,
+      connectionId:
+        typeof parsed.connectionId === "string" && AGENT_ID_PATTERN.test(parsed.connectionId)
+          ? parsed.connectionId
+          : undefined,
+      conversationId:
+        typeof parsed.conversationId === "string" && AGENT_ID_PATTERN.test(parsed.conversationId)
+          ? parsed.conversationId
+          : undefined
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeRecoverableAgentRun(run: Omit<RecoverableAgentRun, "savedAt"> | null): void {
+  try {
+    if (!run) {
+      window.localStorage.removeItem(AGENT_RECOVERABLE_RUN_STORAGE_KEY);
+      return;
+    }
+    window.localStorage.setItem(
+      AGENT_RECOVERABLE_RUN_STORAGE_KEY,
+      JSON.stringify({ ...run, savedAt: Date.now() })
+    );
+  } catch {
+    // A full localStorage must not block closing the page.
+  }
+}
+
+function readAgentConversationRecovery(): AgentConversationRecovery | null {
+  try {
+    const raw = window.localStorage.getItem(AGENT_CONVERSATION_RECOVERY_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      !isRecord(parsed) ||
+      typeof parsed.conversationId !== "string" ||
+      !AGENT_ID_PATTERN.test(parsed.conversationId) ||
+      !Array.isArray(parsed.messages) ||
+      typeof parsed.savedAt !== "number" ||
+      Date.now() - parsed.savedAt > AGENT_CONVERSATION_RECOVERY_TTL_MS
+    ) {
+      window.localStorage.removeItem(AGENT_CONVERSATION_RECOVERY_KEY);
+      return null;
+    }
+
+    const messages = parsed.messages.filter(
+      (message): message is AgentConversationMessage =>
+        isRecord(message) &&
+        typeof message.id === "string" &&
+        typeof message.role === "string" &&
+        typeof message.content === "string"
+    );
+    if (messages.length === 0) {
+      window.localStorage.removeItem(AGENT_CONVERSATION_RECOVERY_KEY);
+      return null;
+    }
+
+    return {
+      conversationId: parsed.conversationId,
+      messages,
+      savedAt: parsed.savedAt
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeAgentConversationRecovery(
+  conversationId: string | null,
+  messages: AgentChatMessage[]
+): void {
+  try {
+    if (!conversationId || messages.length === 0) {
+      window.localStorage.removeItem(AGENT_CONVERSATION_RECOVERY_KEY);
+      return;
+    }
+    window.localStorage.setItem(
+      AGENT_CONVERSATION_RECOVERY_KEY,
+      JSON.stringify({
+        conversationId,
+        messages: conversationMessagesFromAgentChat(messages),
+        savedAt: Date.now()
+      } satisfies AgentConversationRecovery)
+    );
+  } catch {
+    // Quota exhaustion is best effort; the normal save chain still runs.
+  }
+}
+
+function clearAgentConversationRecovery(conversationId?: string | null, notNewerThan?: number): void {
+  try {
+    const current = readAgentConversationRecovery();
+    if (
+      (!conversationId || current?.conversationId === conversationId) &&
+      (notNewerThan === undefined || !current || current.savedAt <= notNewerThan)
+    ) {
+      window.localStorage.removeItem(AGENT_CONVERSATION_RECOVERY_KEY);
+    }
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
 
 function isDeepSeekAgentConfigView(config: Pick<AgentLlmConfigView, "baseUrl" | "model"> | null | undefined): boolean {
   if (!config) {
@@ -286,27 +486,16 @@ const defaultStorageConfigForm: StorageConfigFormState = {
   }
 };
 
-const canvasAssetStore: TLAssetStore = {
-  async upload(_asset, file) {
-    const uploaded = await uploadCanvasAsset(file);
-    return {
-      src: uploaded.url
-    };
-  },
-  resolve(asset, context) {
-    return resolveCanvasAssetUrl(asset, context);
-  }
-};
-
-async function uploadCanvasAsset(file: File): Promise<GeneratedAsset> {
+/** Saves an image prepared in the browser, such as a composed markup reference, as a local asset. */
+async function savePreparedReferenceAsset(dataUrl: string, fileName: string): Promise<GeneratedAsset> {
   const response = await fetch("/api/assets", {
     method: "POST",
     headers: {
       "Content-Type": "application/json"
     },
     body: JSON.stringify({
-      dataUrl: await blobToDataUrl(file),
-      fileName: file.name
+      dataUrl,
+      fileName
     })
   });
 
@@ -315,29 +504,49 @@ async function uploadCanvasAsset(file: File): Promise<GeneratedAsset> {
     throw new Error(body?.error?.message ?? "Asset upload failed.");
   }
 
-  rememberAssetMetadata(body.asset.id, {
-    width: body.asset.width,
-    height: body.asset.height
-  });
   return body.asset;
 }
 
 const promptStarters = [
   {
-    labelKey: "promptStarterProductLabel",
-    promptKey: "promptStarterProductPrompt"
+    labelKey: "promptStarterPortraitRetouchLabel",
+    promptKey: "promptStarterPortraitRetouchPrompt",
+    transparentBackground: false
   },
   {
-    labelKey: "promptStarterInteriorLabel",
-    promptKey: "promptStarterInteriorPrompt"
+    labelKey: "promptStarterProductRetouchLabel",
+    promptKey: "promptStarterProductRetouchPrompt",
+    transparentBackground: false
   },
   {
-    labelKey: "promptStarterAvatarLabel",
-    promptKey: "promptStarterAvatarPrompt"
+    labelKey: "promptStarterBackgroundLabel",
+    promptKey: "promptStarterBackgroundPrompt",
+    transparentBackground: false
   },
   {
-    labelKey: "promptStarterCityLabel",
-    promptKey: "promptStarterCityPrompt"
+    labelKey: "promptStarterCampaignLabel",
+    promptKey: "promptStarterCampaignPrompt",
+    transparentBackground: false
+  },
+  {
+    labelKey: "promptStarterSceneLabel",
+    promptKey: "promptStarterScenePrompt",
+    transparentBackground: false
+  },
+  {
+    labelKey: "promptStarterCutoutLabel",
+    promptKey: "promptStarterCutoutPrompt",
+    transparentBackground: true
+  },
+  {
+    labelKey: "promptStarterEcommerceLabel",
+    promptKey: "promptStarterEcommercePrompt",
+    transparentBackground: false
+  },
+  {
+    labelKey: "promptStarterRestoreLabel",
+    promptKey: "promptStarterRestorePrompt",
+    transparentBackground: false
   }
 ] as const;
 const DEFAULT_SIZE_PRESET_ID = "portrait-4k";
@@ -403,8 +612,7 @@ const quickSizePresetIds = new Set([
   DEFAULT_SIZE_PRESET_ID
 ]);
 const quickSizePresets = SIZE_PRESETS.filter((preset) => quickSizePresetIds.has(preset.id));
-const PRIMARY_GENERATION_COUNTS: readonly GenerationCount[] = [1, 2, 4];
-const EXTENDED_GENERATION_COUNTS: readonly GenerationCount[] = [8, 16];
+const PRIMARY_GENERATION_COUNTS: readonly GenerationCount[] = [1, 2, 4, 8];
 
 type GalleryPageModule = { default: typeof import("../gallery/GalleryPage").GalleryPage };
 let galleryPageModulePromise: Promise<GalleryPageModule> | undefined;
@@ -429,6 +637,49 @@ function loadPromptPoolPageModule(): Promise<PromptPoolPageModule> {
 }
 
 const LazyPromptPoolPage = lazy(loadPromptPoolPageModule);
+
+const LazyHomePage = lazy(async () => ({ default: (await import("../home/HomePage")).HomePage }));
+
+type CanvasStageModule = { default: typeof import("./CanvasStage").CanvasStage };
+let canvasStageModulePromise: Promise<CanvasStageModule> | undefined;
+function loadCanvasStageModule(): Promise<CanvasStageModule> {
+  canvasStageModulePromise ??= import("./CanvasStage").then((module) => ({ default: module.CanvasStage }));
+  return canvasStageModulePromise;
+}
+const LazyCanvasStage = lazy(loadCanvasStageModule);
+function preloadCanvasStage(): void {
+  void loadCanvasStageModule();
+}
+const LazyProviderConfigDialog = lazy(async () => ({
+  default: (await import("../provider-config/ProviderConfigDialog")).ProviderConfigDialog
+}));
+const LazyAgentSkillDialog = lazy(async () => ({
+  default: (await import("../agent/AgentSkillDialog")).AgentSkillDialog
+}));
+
+// The image editors are only needed when the user opens them from the reference panel.
+const LazyMaskEditorDialog = lazy(async () => ({ default: (await import("../edit/MaskEditorDialog")).MaskEditorDialog }));
+const LazySketchBoardDialog = lazy(async () => ({ default: (await import("../edit/SketchBoardDialog")).SketchBoardDialog }));
+
+interface ImageEditorTarget {
+  kind: ImageEditorKind;
+  localAssetId: string;
+}
+
+interface PreparedReferenceRequest {
+  referenceInput: GenerationReferenceInput;
+  /** True when the reference image is a copy with markup composed into it. */
+  usesMarkup: boolean;
+}
+
+function isCompleteMaskStroke(record: unknown): boolean {
+  if (typeof record !== "object" || record === null || !("typeName" in record) || record.typeName !== "shape") {
+    return false;
+  }
+
+  const shape = record as TLShape;
+  return isGenerationMaskShape(shape) && shape.type === "draw" && shape.props.isComplete === true;
+}
 
 function preloadPromptPoolPage(): void {
   void loadPromptPoolPageModule();
@@ -505,6 +756,17 @@ function agentConversationTitle(messages: AgentChatMessage[]): string | undefine
   return title.length > 120 ? `${title.slice(0, 119)}...` : title;
 }
 
+function agentConversationPreview(messages: AgentConversationMessage[]): string | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const content = messages[index]?.content.trim();
+    if (content) {
+      return content.length > 160 ? `${content.slice(0, 159)}...` : content;
+    }
+  }
+
+  return undefined;
+}
+
 function conversationMessagesFromAgentChat(messages: AgentChatMessage[]): AgentConversationMessage[] {
   return messages.map((message) => ({
     id: message.id,
@@ -526,10 +788,32 @@ function conversationMessagesFromAgentChat(messages: AgentChatMessage[]): AgentC
   }));
 }
 
-function agentChatMessagesFromConversation(messages: AgentConversationMessage[]): AgentChatMessage[] {
+function agentChatMessagesFromConversation(
+  messages: AgentConversationMessage[],
+  options: { terminalizeRunningPlans?: boolean; terminalMessage?: string } = {}
+): AgentChatMessage[] {
   return messages.flatMap((message) => {
-    if (!isAgentChatMessageRole(message.role)) {
+    if (
+      !isRecord(message) ||
+      typeof message.id !== "string" ||
+      !isAgentChatMessageRole(message.role) ||
+      typeof message.content !== "string"
+    ) {
       return [];
+    }
+
+    let plan = message.plan as AgentConversationMessage["plan"];
+    if (options.terminalizeRunningPlans && isGenerationPlan(plan) && plan.status === "running") {
+      plan = {
+        ...plan,
+        status: "failed",
+        updatedAt: new Date().toISOString(),
+        jobs: plan.jobs.map((job) =>
+          job.status === "running" || job.status === "queued"
+            ? { ...job, status: "failed", error: options.terminalMessage ?? job.error }
+            : job
+        )
+      };
     }
 
     return [
@@ -540,16 +824,18 @@ function agentChatMessagesFromConversation(messages: AgentConversationMessage[])
         details: message.details,
         timestamp: message.timestamp,
         runId: message.runId,
-        plan: message.plan,
-        previews: message.previews?.map((preview) => ({
-          id: preview.id,
-          assetId: preview.assetId,
-          jobId: preview.jobId,
-          outputId: preview.outputId,
-          planId: preview.planId,
-          shapeId: preview.shapeId as TLShapeId | undefined,
-          url: preview.url
-        }))
+        plan,
+        previews: Array.isArray(message.previews)
+          ? message.previews.map((preview) => ({
+              id: preview.id,
+              assetId: preview.assetId,
+              jobId: preview.jobId,
+              outputId: preview.outputId,
+              planId: preview.planId,
+              shapeId: preview.shapeId as TLShapeId | undefined,
+              url: preview.url
+            }))
+          : undefined
       }
     ];
   });
@@ -574,11 +860,14 @@ interface GenerationSubmitInput {
   quality: ImageQuality;
   outputFormat: OutputFormat;
   count: GenerationCount;
+  transparentBackground: boolean;
 }
 
 interface GenerationReferenceInput {
   referenceImages: ReferenceImageInput[];
   referenceAssetIds?: string[];
+  /** PNG data URL of the edit mask; belongs to referenceImages[0]. */
+  maskDataUrl?: string;
 }
 
 interface GenerationPlaceholderPlacement {
@@ -589,6 +878,8 @@ interface GenerationPlaceholderPlacement {
   height: number;
   targetWidth: number;
   targetHeight: number;
+  /** Index of the generation output this placeholder is paired with. */
+  outputIndex: number;
 }
 
 interface AgentOutputPlacementLayout {
@@ -601,6 +892,18 @@ interface AgentOutputPlacementLayout {
 interface ActiveGenerationPlaceholders {
   requestId: string;
   placements: GenerationPlaceholderPlacement[];
+}
+
+interface PendingProjectSave {
+  snapshot: TLEditorSnapshot;
+  keepalive: boolean;
+  draftSavedAt: number;
+}
+
+interface ProjectDraftCandidate {
+  snapshot: PersistedSnapshot;
+  savedAt: number;
+  baseUpdatedAt: string | null;
 }
 
 interface AgentJobPlaceholderSet {
@@ -646,12 +949,16 @@ interface StorageSecretTouchedState {
 }
 
 interface ReferenceSelectionItem {
+  /** Id of the image shape on the canvas. */
+  shapeId: TLShapeId;
   assetId: TLAssetId | null;
   localAssetId?: string;
   name: string;
   sourceUrl: string;
   width: number;
   height: number;
+  /** True when the image is displayed rotated; canvas strokes cannot be aligned with it. */
+  isRotated: boolean;
   canvasX: number;
   canvasY: number;
   canvasWidth: number;
@@ -985,12 +1292,74 @@ function filterLoadingPlaceholdersFromSnapshot<TSnapshot>(snapshot: TSnapshot): 
   return filterLoadingPlaceholdersFromStoreSnapshot(snapshot);
 }
 
+async function sendProjectSnapshot(
+  snapshot: TLEditorSnapshot,
+  keepalive: boolean,
+  expectedUpdatedAt: string | undefined,
+  signal?: AbortSignal
+): Promise<
+  { ok: true; updatedAt?: string } | { ok: false; conflict: boolean; aborted?: boolean }
+> {
+  try {
+    const response = await fetch("/api/project", {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Project-Save-Light": "1"
+      },
+      body: JSON.stringify({
+        snapshot,
+        ...(expectedUpdatedAt ? { expectedUpdatedAt } : {})
+      }),
+      keepalive,
+      signal: signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+        : AbortSignal.timeout(30_000)
+    });
+    if (response.status === 409) {
+      const body = (await response.json().catch(() => undefined)) as
+        | { error?: { code?: string } }
+        | undefined;
+      return {
+        ok: false,
+        conflict: body?.error?.code === "project_snapshot_conflict"
+      };
+    }
+    if (!response.ok) {
+      return { ok: false, conflict: false };
+    }
+
+    const headerUpdatedAt = response.headers.get("x-project-updated-at")?.trim();
+    if (headerUpdatedAt) {
+      // With X-Project-Save-Light the body is just { updatedAt }; read it instead of cancelling
+      // (a cancelled body shows up as a failed request in browser tooling).
+      const lightBody = (await response.json().catch(() => undefined)) as
+        | { updatedAt?: unknown }
+        | undefined;
+      return {
+        ok: true,
+        updatedAt:
+          typeof lightBody?.updatedAt === "string" ? lightBody.updatedAt : headerUpdatedAt
+      };
+    }
+
+    const body = (await response.json().catch(() => undefined)) as Partial<ProjectState> | undefined;
+    return {
+      ok: true,
+      updatedAt: typeof body?.updatedAt === "string" ? body.updatedAt : undefined
+    };
+  } catch {
+    // Leaving the page is best effort: the browser rejects keepalive bodies over its size limit.
+    return { ok: false, conflict: false, aborted: signal?.aborted === true };
+  }
+}
+
 function coerceStylePresetId(value: string): StylePresetId {
   return STYLE_PRESETS.some((preset) => preset.id === value) ? (value as StylePresetId) : "none";
 }
 
 function coerceGenerationCount(value: number): GenerationCount {
-  return GENERATION_COUNTS.includes(value as GenerationCount) ? (value as GenerationCount) : 1;
+  return Number.isSafeInteger(value) ? Math.min(MAX_GENERATION_COUNT, Math.max(1, value)) : 1;
 }
 
 function sizePresetIdForSize(widthValue: number, heightValue: number): string {
@@ -1047,6 +1416,95 @@ function sizeSelectionForSize(
   }
 
   return undefined;
+}
+
+function aspectRatioPresetIdForSize(widthValue: number, heightValue: number): AspectRatioPresetId {
+  const referenceRatio = widthValue / heightValue;
+  let best: AspectRatioPresetId = "1-1";
+  let bestDifference = Number.POSITIVE_INFINITY;
+
+  for (const preset of ASPECT_RATIO_PRESETS) {
+    const [ratioWidth, ratioHeight] = preset.id.split("-").map(Number);
+    const difference = Math.abs(Math.log((ratioWidth / ratioHeight) / referenceRatio));
+    if (difference < bestDifference) {
+      best = preset.id;
+      bestDifference = difference;
+    }
+  }
+
+  return best;
+}
+
+function resolutionPresetIdForSize(size: ImageSize): ResolutionPresetId {
+  const tier = resolutionTierForSize(size);
+  return tier === "4K" ? "4k" : tier === "2K" ? "2k" : "1k";
+}
+
+function referenceDimension(value: number): number {
+  if (!Number.isFinite(value)) {
+    return MIN_IMAGE_DIMENSION;
+  }
+  const snapped = Math.round(value / IMAGE_SIZE_MULTIPLE) * IMAGE_SIZE_MULTIPLE;
+  return Math.min(MAX_IMAGE_DIMENSION, Math.max(MIN_IMAGE_DIMENSION, snapped));
+}
+
+function referenceGenerationSize(widthValue: number, heightValue: number): ImageSize {
+  let width = Number.isFinite(widthValue) && widthValue > 0 ? widthValue : DEFAULT_SIZE.width;
+  let height = Number.isFinite(heightValue) && heightValue > 0 ? heightValue : DEFAULT_SIZE.height;
+
+  // Reference assets can be arbitrary sizes. Keep their shape, but snap to the
+  // dimensions that the generation API accepts instead of producing a size error.
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    width = referenceDimension(width);
+    height = referenceDimension(height);
+    const validation = validateImageSize({ width, height });
+    if (validation.ok) {
+      return { width, height };
+    }
+
+    const area = width * height;
+    switch (validation.reason) {
+      case "aspect_ratio":
+        if (width > height) {
+          width = height * MAX_IMAGE_ASPECT_RATIO;
+        } else {
+          height = width * MAX_IMAGE_ASPECT_RATIO;
+        }
+        break;
+      case "too_large":
+      case "total_pixels_too_large": {
+        const scale = Math.min(
+          MAX_IMAGE_DIMENSION / Math.max(width, height),
+          Math.sqrt(MAX_TOTAL_PIXELS / area)
+        );
+        width *= scale;
+        height *= scale;
+        break;
+      }
+      case "too_small":
+      case "total_pixels_too_small": {
+        const scale = Math.max(
+          MIN_IMAGE_DIMENSION / Math.min(width, height),
+          Math.sqrt(MIN_TOTAL_PIXELS / area)
+        );
+        width *= scale;
+        height *= scale;
+        break;
+      }
+      case "non_integer":
+        width = Math.round(width);
+        height = Math.round(height);
+        break;
+      case "not_multiple":
+        break;
+      default:
+        return { width: DEFAULT_SIZE.width, height: DEFAULT_SIZE.height };
+    }
+  }
+
+  return validateImageSize({ width, height }).ok
+    ? { width, height }
+    : { width: DEFAULT_SIZE.width, height: DEFAULT_SIZE.height };
 }
 
 function firstDownloadableAsset(record: GenerationRecord): GeneratedAsset | undefined {
@@ -1107,6 +1565,7 @@ function createTemporaryGenerationRecord(input: {
     status: "running",
     referenceAssetIds,
     referenceAssetId: referenceAssetIds?.[0] ?? input.referenceAssetId,
+    transparentBackground: input.submitInput.transparentBackground,
     createdAt: new Date().toISOString(),
     outputs: []
   };
@@ -1210,6 +1669,16 @@ function createTldrawShapeId(): TLShapeId {
   return `shape:${crypto.randomUUID()}` as TLShapeId;
 }
 
+type AgentImageTextMode = "layout" | "render";
+
+function readStoredAgentImageTextMode(): AgentImageTextMode {
+  try {
+    return window.localStorage.getItem(AGENT_IMAGE_TEXT_MODE_STORAGE_KEY) === "render" ? "render" : "layout";
+  } catch {
+    return "layout";
+  }
+}
+
 function displaySize(size: ImageSize): { width: number; height: number } {
   const scale = Math.min(1, 340 / size.width, 300 / size.height);
   return {
@@ -1242,7 +1711,8 @@ function createCenteredPlacements(editor: Editor, countValue: GenerationCount, s
       width: placeholderSize.width,
       height: placeholderSize.height,
       targetWidth: size.width,
-      targetHeight: size.height
+      targetHeight: size.height,
+      outputIndex: index
     };
   });
 }
@@ -1280,7 +1750,8 @@ function createReferenceAdjacentPlacements(
       width: placeholderSize.width,
       height: placeholderSize.height,
       targetWidth: size.width,
-      targetHeight: size.height
+      targetHeight: size.height,
+      outputIndex: index
     };
   });
 }
@@ -1294,7 +1765,7 @@ function createGenerationPlaceholdersFromPlacements(
   const placeholderIds = placements.map((placement) => placement.id);
 
   editor.createShapes<GenerationPlaceholderShape>(
-    placements.map((placement, index) => ({
+    placements.map((placement) => ({
       id: placement.id,
       type: GENERATION_PLACEHOLDER_TYPE,
       x: placement.x,
@@ -1307,7 +1778,7 @@ function createGenerationPlaceholdersFromPlacements(
         status: "loading",
         error: "",
         requestId: String(requestId),
-        outputIndex: index
+        outputIndex: placement.outputIndex
       }
     }))
   );
@@ -1386,7 +1857,9 @@ function agentOutputPlacementForSize(
     width: size.width,
     height: size.height,
     targetWidth: targetSize.width,
-    targetHeight: targetSize.height
+    targetHeight: targetSize.height,
+    // Grid position within the plan layout; callers narrow it to the per-job output index.
+    outputIndex: index
   };
 }
 
@@ -1466,7 +1939,9 @@ function createImageShape(
       assetId,
       w: placement.width,
       h: placement.height,
-      url: asset.url,
+      // tldraw renders its own white hyperlink button for image shapes with a `url`. The app has
+      // its own open-original control and the image toolbar, so the duplicate link is left blank.
+      url: "",
       playing: true,
       crop: null,
       flipX: false,
@@ -1482,13 +1957,15 @@ function replaceGenerationPlaceholders(editor: Editor, placeholderSet: ActiveGen
   const replacedPlaceholderIds: TLShapeId[] = [];
   const failedUpdates: Array<TLShapePartial<GenerationPlaceholderShape>> = [];
 
-  placeholderSet.placements.forEach((placement, index) => {
+  placeholderSet.placements.forEach((placement) => {
     const placeholderShape = editor.getShape(placement.id);
     if (!isGenerationPlaceholderShape(placeholderShape)) {
       return;
     }
 
-    const output = record.outputs[index];
+    // Pair each placeholder with its own output so that a partial success never shifts
+    // the remaining placeholders onto another output's index.
+    const output = record.outputs[placement.outputIndex];
     if (output?.status === "succeeded" && output.asset) {
       const resolvedPlacement = livePlacement(editor, placement);
       assets.push(createImageAsset(output.asset));
@@ -1677,17 +2154,12 @@ function placeholderSetForGenerationRecord(editor: Editor, record: GenerationRec
           width: shape.props.w,
           height: shape.props.h,
           targetWidth: shape.props.targetWidth,
-          targetHeight: shape.props.targetHeight
+          targetHeight: shape.props.targetHeight,
+          outputIndex: shape.props.outputIndex
         } satisfies GenerationPlaceholderPlacement
       ];
     })
-    .sort((left, right) => {
-      const leftShape = editor.getShape(left.id);
-      const rightShape = editor.getShape(right.id);
-      const leftIndex = isGenerationPlaceholderShape(leftShape) ? leftShape.props.outputIndex : 0;
-      const rightIndex = isGenerationPlaceholderShape(rightShape) ? rightShape.props.outputIndex : 0;
-      return leftIndex - rightIndex;
-    });
+    .sort((left, right) => left.outputIndex - right.outputIndex);
 
   return placements.length > 0
     ? {
@@ -1695,6 +2167,18 @@ function placeholderSetForGenerationRecord(editor: Editor, record: GenerationRec
         placements
       }
     : undefined;
+}
+
+function hasPendingGenerationPlaceholderWork(editor: Editor, record: GenerationRecord, placeholderSet: ActiveGenerationPlaceholders): boolean {
+  return placeholderSet.placements.some((placement) => {
+    const shape = editor.getShape(placement.id);
+    if (!isGenerationPlaceholderShape(shape)) {
+      return false;
+    }
+
+    const output = record.outputs[placement.outputIndex];
+    return shape.props.status !== "failed" || (output?.status === "succeeded" && Boolean(output.asset));
+  });
 }
 
 function resolveReferenceSelection(editor: Editor, t: Translate): ReferenceSelection {
@@ -1740,12 +2224,14 @@ function resolveReferenceSelection(editor: Editor, t: Translate): ReferenceSelec
 
     const bounds = editor.getShapePageBounds(imageShape);
     references.push({
+      shapeId: imageShape.id,
       assetId: imageShape.props.assetId,
       localAssetId: getLocalAssetId(asset, sourceUrl),
       name: getReferenceName(asset, sourceUrl),
       sourceUrl,
       width: asset?.type === "image" ? asset.props.w : imageShape.props.w,
       height: asset?.type === "image" ? asset.props.h : imageShape.props.h,
+      isRotated: isCanvasEditUnsupported(editor, imageShape),
       canvasX: bounds?.x ?? imageShape.x,
       canvasY: bounds?.y ?? imageShape.y,
       canvasWidth: bounds?.w ?? imageShape.props.w,
@@ -1810,12 +2296,14 @@ function resolveAgentReferenceSelection(editor: Editor, t: Translate): AgentRefe
     }
 
     references.push({
+      shapeId: imageShape.id,
       assetId: imageShape.props.assetId,
       localAssetId: getLocalAssetId(asset, sourceUrl),
       name: getReferenceName(asset, sourceUrl),
       sourceUrl,
       width: asset?.type === "image" ? asset.props.w : imageShape.props.w,
       height: asset?.type === "image" ? asset.props.h : imageShape.props.h,
+      isRotated: isCanvasEditUnsupported(editor, imageShape),
       canvasX: bounds?.x ?? imageShape.x,
       canvasY: bounds?.y ?? imageShape.y,
       canvasWidth: bounds?.w ?? imageShape.props.w,
@@ -1855,12 +2343,14 @@ function areReferenceSelectionsEqual(left: ReferenceSelection, right: ReferenceS
       const rightReference = right.references[index];
       return (
         rightReference !== undefined &&
+        leftReference.shapeId === rightReference.shapeId &&
         leftReference.assetId === rightReference.assetId &&
         leftReference.localAssetId === rightReference.localAssetId &&
         leftReference.name === rightReference.name &&
         leftReference.sourceUrl === rightReference.sourceUrl &&
         leftReference.width === rightReference.width &&
         leftReference.height === rightReference.height &&
+        leftReference.isRotated === rightReference.isRotated &&
         leftReference.canvasX === rightReference.canvasX &&
         leftReference.canvasY === rightReference.canvasY &&
         leftReference.canvasWidth === rightReference.canvasWidth &&
@@ -1881,12 +2371,14 @@ function areAgentReferenceSelectionsEqual(left: AgentReferenceSelection, right: 
       const rightReference = right.references[index];
       return (
         rightReference !== undefined &&
+        leftReference.shapeId === rightReference.shapeId &&
         leftReference.assetId === rightReference.assetId &&
         leftReference.localAssetId === rightReference.localAssetId &&
         leftReference.name === rightReference.name &&
         leftReference.sourceUrl === rightReference.sourceUrl &&
         leftReference.width === rightReference.width &&
         leftReference.height === rightReference.height &&
+        leftReference.isRotated === rightReference.isRotated &&
         leftReference.canvasX === rightReference.canvasX &&
         leftReference.canvasY === rightReference.canvasY &&
         leftReference.canvasWidth === rightReference.canvasWidth &&
@@ -1894,73 +2386,6 @@ function areAgentReferenceSelectionsEqual(left: AgentReferenceSelection, right: 
       );
     })
   );
-}
-
-function getImageSourceUrl(shape: TLImageShape, asset: TLAsset | undefined): string | undefined {
-  const assetSrc = asset?.type === "image" && typeof asset.props.src === "string" ? asset.props.src : undefined;
-  return assetSrc || shape.props.url || undefined;
-}
-
-function getAssetMimeType(asset: TLAsset | undefined): string | undefined {
-  return asset?.type === "image" && typeof asset.props.mimeType === "string" ? asset.props.mimeType : undefined;
-}
-
-function isReadableReferenceSource(sourceUrl: string, asset: TLAsset | undefined): boolean {
-  const assetMimeType = getAssetMimeType(asset);
-  if (assetMimeType && !isSupportedReferenceImageType(assetMimeType)) {
-    return false;
-  }
-
-  if (sourceUrl.startsWith("data:")) {
-    const mimeType = /^data:([^;,]+)/iu.exec(sourceUrl)?.[1];
-    return Boolean(mimeType && isSupportedReferenceImageType(mimeType));
-  }
-
-  if (sourceUrl.startsWith("blob:")) {
-    return true;
-  }
-
-  try {
-    return new URL(sourceUrl, window.location.origin).origin === window.location.origin;
-  } catch {
-    return false;
-  }
-}
-
-function getReferenceName(asset: TLAsset | undefined, sourceUrl: string): string {
-  if (asset?.type === "image" && asset.props.name) {
-    return asset.props.name;
-  }
-
-  try {
-    const pathname = new URL(sourceUrl, window.location.origin).pathname;
-    return pathname.split("/").filter(Boolean).at(-1) || "reference-image";
-  } catch {
-    return "reference-image";
-  }
-}
-
-function getLocalAssetId(asset: TLAsset | undefined, sourceUrl?: string): string | undefined {
-  const localAssetId = asset?.meta && typeof asset.meta.localAssetId === "string" ? asset.meta.localAssetId : undefined;
-  if (localAssetId) {
-    return localAssetId;
-  }
-
-  if (!sourceUrl) {
-    return undefined;
-  }
-
-  try {
-    const url = new URL(sourceUrl, window.location.origin);
-    if (url.origin === window.location.origin) {
-      const match = /^\/api\/assets\/([^/?#]+)(?:\/(?:download|preview))?$/u.exec(url.pathname);
-      return match?.[1];
-    }
-  } catch {
-    return undefined;
-  }
-
-  return undefined;
 }
 
 function getCanvasImageAssetIds(editor: Editor): Set<string> {
@@ -1979,357 +2404,6 @@ function getCanvasImageAssetIds(editor: Editor): Set<string> {
   }
 
   return assetIds;
-}
-
-function resolveCanvasAssetUrl(asset: TLAsset, context: TLAssetContext): string | null {
-  if (asset.type !== "image") {
-    return "src" in asset.props && typeof asset.props.src === "string" ? asset.props.src : null;
-  }
-
-  const sourceUrl = asset.props.src;
-  if (!sourceUrl || context.shouldResolveToOriginal) {
-    return sourceUrl || null;
-  }
-
-  const localAssetId = getLocalAssetId(asset, sourceUrl);
-  if (!localAssetId) {
-    return sourceUrl;
-  }
-
-  const previewWidth = Math.max(
-    previewWidthForAssetContext(asset, context),
-    initialCanvasPreviewWidths.get(localAssetId) ?? ASSET_PREVIEW_WIDTHS[0]
-  );
-  return assetPreviewUrl(localAssetId, previewWidth);
-}
-
-function previewWidthForAssetContext(asset: Extract<TLAsset, { type: "image" }>, context: TLAssetContext): AssetPreviewWidth {
-  const dpr = Number.isFinite(context.dpr) && context.dpr > 0 ? context.dpr : window.devicePixelRatio || 1;
-  const requestedWidth = Math.max(1, Math.ceil(asset.props.w * context.screenScale * dpr));
-  return ASSET_PREVIEW_WIDTHS.find((widthValue) => widthValue >= requestedWidth) ?? ASSET_PREVIEW_WIDTHS[ASSET_PREVIEW_WIDTHS.length - 1];
-}
-
-interface CanvasResolutionBadgeTarget {
-  localAssetId?: string;
-  fallbackSize: ImageSize;
-  badgeScale: number;
-  screenX: number;
-  screenY: number;
-}
-
-interface CanvasImageOpenTarget {
-  url: string;
-  screenX: number;
-  screenY: number;
-}
-
-interface ClientPoint {
-  x: number;
-  y: number;
-}
-
-function CanvasResolutionBadgeOverlay() {
-  const editor = useEditor();
-  const pointerClientPoint = usePointerClientPoint(editor);
-  const target = useValue("canvas resolution badge target", () => getCanvasResolutionBadgeTarget(editor, pointerClientPoint), [
-    editor,
-    pointerClientPoint?.x,
-    pointerClientPoint?.y
-  ]);
-  const [loadedMetadata, setLoadedMetadata] = useState<{ assetId: string; size: ImageSize } | undefined>();
-
-  const localAssetId = target?.localAssetId;
-  const cachedMetadata = localAssetId ? assetMetadataCache.get(localAssetId) : undefined;
-  const loadedSize = loadedMetadata && loadedMetadata.assetId === localAssetId ? loadedMetadata.size : undefined;
-  const resolvedSize = localAssetId ? (cachedMetadata ?? loadedSize) : target?.fallbackSize;
-
-  useEffect(() => {
-    if (!localAssetId || assetMetadataCache.has(localAssetId)) {
-      return;
-    }
-
-    let isActive = true;
-    void fetchAssetMetadata(localAssetId).then((size) => {
-      if (isActive && size) {
-        setLoadedMetadata({ assetId: localAssetId, size });
-      }
-    });
-
-    return () => {
-      isActive = false;
-    };
-  }, [localAssetId]);
-
-  if (!target || !resolvedSize) {
-    return null;
-  }
-
-  const tier: ResolutionTier = resolutionTierForSize(resolvedSize);
-
-  return (
-    <span
-      aria-hidden="true"
-      className="canvas-resolution-badge"
-      data-resolution-tier={tier}
-      data-testid="canvas-resolution-badge"
-      style={{
-        transform: `translate3d(${Math.round(target.screenX + resolutionBadgeOffset(target.badgeScale))}px, ${Math.round(
-          target.screenY + resolutionBadgeOffset(target.badgeScale)
-        )}px, 0) scale(${target.badgeScale})`
-      }}
-    >
-      {tier}
-    </span>
-  );
-}
-
-function CanvasSnapIndicator({ className, ...props }: TLSnapIndicatorProps) {
-  const snapIndicatorClassName = className ? `canvas-snap-indicator ${className}` : "canvas-snap-indicator";
-  return <DefaultSnapIndicator {...props} className={snapIndicatorClassName} />;
-}
-
-function CanvasImageOpenOverlay() {
-  const editor = useEditor();
-  const { t } = useI18n();
-  const target = useValue("selected canvas image open target", () => getSelectedImageOpenTarget(editor), [editor]);
-
-  if (!target) {
-    return null;
-  }
-
-  return (
-    <button
-      aria-label={t("canvasOpenOriginalImage")}
-      className="canvas-image-open-button"
-      data-testid="canvas-image-open-button"
-      style={{
-        transform: `translate3d(${Math.round(target.screenX)}px, ${Math.round(target.screenY)}px, 0)`
-      }}
-      title={t("canvasOpenOriginalImage")}
-      type="button"
-      onClick={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        window.open(target.url, "_blank", "noopener,noreferrer");
-      }}
-      onPointerDown={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-      }}
-    >
-      <ExternalLink className="size-4" aria-hidden="true" />
-    </button>
-  );
-}
-
-function usePointerClientPoint(editor: Editor): ClientPoint | undefined {
-  const [point, setPoint] = useState<ClientPoint | undefined>();
-  const frameRef = useRef<number | undefined>();
-  const latestPointRef = useRef<ClientPoint | undefined>();
-
-  useEffect(() => {
-    const ownerWindow = editor.getContainer().ownerDocument.defaultView ?? window;
-
-    const updatePoint = (nextPoint: ClientPoint | undefined) => {
-      latestPointRef.current = nextPoint;
-      if (frameRef.current !== undefined) {
-        return;
-      }
-
-      frameRef.current = ownerWindow.requestAnimationFrame(() => {
-        frameRef.current = undefined;
-        setPoint(latestPointRef.current);
-      });
-    };
-
-    const handlePointerMove = (event: PointerEvent) => {
-      updatePoint({
-        x: event.clientX,
-        y: event.clientY
-      });
-    };
-    const handlePointerLeave = () => updatePoint(undefined);
-
-    ownerWindow.addEventListener("pointermove", handlePointerMove, { passive: true });
-    ownerWindow.addEventListener("pointerleave", handlePointerLeave);
-    ownerWindow.addEventListener("blur", handlePointerLeave);
-
-    return () => {
-      ownerWindow.removeEventListener("pointermove", handlePointerMove);
-      ownerWindow.removeEventListener("pointerleave", handlePointerLeave);
-      ownerWindow.removeEventListener("blur", handlePointerLeave);
-      if (frameRef.current !== undefined) {
-        ownerWindow.cancelAnimationFrame(frameRef.current);
-      }
-    };
-  }, [editor]);
-
-  return point;
-}
-
-function getCanvasResolutionBadgeTarget(editor: Editor, pointerClientPoint: ClientPoint | undefined): CanvasResolutionBadgeTarget | undefined {
-  const imageShape = getImageShapeUnderPointer(editor, pointerClientPoint);
-  if (!imageShape) {
-    return undefined;
-  }
-
-  const bounds = editor.getShapePageBounds(imageShape);
-  if (!bounds) {
-    return undefined;
-  }
-
-  const asset = imageShape.props.assetId ? editor.getAsset(imageShape.props.assetId) : undefined;
-  const sourceUrl = getImageSourceUrl(imageShape, asset);
-  const localAssetId = getLocalAssetId(asset, sourceUrl);
-  const topLeft = editor.pageToScreen({ x: bounds.x, y: bounds.y });
-  const bottomRight = editor.pageToScreen({ x: bounds.x + bounds.w, y: bounds.y + bounds.h });
-  const containerRect = editor.getContainer().getBoundingClientRect();
-  const screenWidth = Math.abs(bottomRight.x - topLeft.x);
-  const screenHeight = Math.abs(bottomRight.y - topLeft.y);
-
-  return {
-    localAssetId,
-    fallbackSize: fallbackImageSize(imageShape, asset),
-    badgeScale: resolutionBadgeScale(screenWidth, screenHeight, containerRect.width),
-    screenX: topLeft.x - containerRect.left,
-    screenY: topLeft.y - containerRect.top
-  };
-}
-
-function getSelectedImageOpenTarget(editor: Editor): CanvasImageOpenTarget | undefined {
-  const selectedShapes = editor.getSelectedShapes();
-  if (selectedShapes.length !== 1 || selectedShapes[0]?.type !== "image") {
-    return undefined;
-  }
-
-  const imageShape = selectedShapes[0] as TLImageShape;
-  const bounds = editor.getShapePageBounds(imageShape);
-  if (!bounds) {
-    return undefined;
-  }
-
-  const asset = imageShape.props.assetId ? editor.getAsset(imageShape.props.assetId) : undefined;
-  const sourceUrl = getImageSourceUrl(imageShape, asset);
-  const localAssetId = getLocalAssetId(asset, sourceUrl);
-  const url = localAssetId
-    ? assetInlineUrl(localAssetId)
-    : typeof imageShape.props.url === "string" && imageShape.props.url.trim()
-      ? imageShape.props.url
-      : sourceUrl;
-  if (!url) {
-    return undefined;
-  }
-
-  const topRight = editor.pageToScreen({ x: bounds.x + bounds.w, y: bounds.y });
-  const containerRect = editor.getContainer().getBoundingClientRect();
-
-  return {
-    url,
-    screenX: topRight.x - containerRect.left + 8,
-    screenY: topRight.y - containerRect.top - 8
-  };
-}
-
-function resolutionBadgeScale(screenWidth: number, screenHeight: number, canvasWidth: number): number {
-  const imageShortSide = Math.max(0, Math.min(screenWidth, screenHeight));
-  const imageScale =
-    imageShortSide >= RESOLUTION_BADGE_FULL_SIZE_IMAGE_SIDE
-      ? 1
-      : RESOLUTION_BADGE_MIN_SCALE +
-        ((Math.max(imageShortSide, RESOLUTION_BADGE_SMALL_IMAGE_SIDE) - RESOLUTION_BADGE_SMALL_IMAGE_SIDE) /
-          (RESOLUTION_BADGE_FULL_SIZE_IMAGE_SIDE - RESOLUTION_BADGE_SMALL_IMAGE_SIDE)) *
-          (1 - RESOLUTION_BADGE_MIN_SCALE);
-  const canvasScale = canvasWidth < 520 ? 0.78 : canvasWidth < 760 ? 0.88 : 1;
-
-  return Math.max(RESOLUTION_BADGE_MIN_SCALE, Math.min(1, imageScale, canvasScale));
-}
-
-function resolutionBadgeOffset(scale: number): number {
-  return Math.max(4, RESOLUTION_BADGE_BASE_OFFSET * scale);
-}
-
-function getImageShapeUnderPointer(editor: Editor, pointerClientPoint: ClientPoint | undefined): TLImageShape | undefined {
-  if (!pointerClientPoint || !isPointerOverCanvas(editor, pointerClientPoint)) {
-    return undefined;
-  }
-
-  const shapeAtPoint = editor.getShapeAtPoint(editor.screenToPage(pointerClientPoint), {
-    hitInside: true,
-    renderingOnly: true,
-    filter: (shape) => shape.type === "image"
-  });
-
-  return shapeAtPoint?.type === "image" ? (shapeAtPoint as TLImageShape) : undefined;
-}
-
-function isPointerOverCanvas(editor: Editor, pointerClientPoint: ClientPoint): boolean {
-  const target = editor.getContainer().ownerDocument.elementFromPoint(pointerClientPoint.x, pointerClientPoint.y);
-  return Boolean(target?.closest(".tl-canvas"));
-}
-
-function fallbackImageSize(imageShape: TLImageShape, asset: TLAsset | undefined): ImageSize {
-  if (asset?.type === "image" && isUsableImageSize(asset.props)) {
-    return {
-      width: asset.props.w,
-      height: asset.props.h
-    };
-  }
-
-  return {
-    width: imageShape.props.w,
-    height: imageShape.props.h
-  };
-}
-
-function isUsableImageSize(size: { width?: unknown; height?: unknown; w?: unknown; h?: unknown }): boolean {
-  const width = typeof size.width === "number" ? size.width : size.w;
-  const height = typeof size.height === "number" ? size.height : size.h;
-  return typeof width === "number" && typeof height === "number" && Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0;
-}
-
-function rememberAssetMetadata(assetId: string, size: ImageSize): void {
-  if (isUsableImageSize(size)) {
-    assetMetadataCache.set(assetId, size);
-  }
-}
-
-async function fetchAssetMetadata(assetId: string): Promise<ImageSize | undefined> {
-  const cached = assetMetadataCache.get(assetId);
-  if (cached) {
-    return cached;
-  }
-
-  const existingRequest = assetMetadataRequests.get(assetId);
-  if (existingRequest) {
-    return existingRequest;
-  }
-
-  const request = fetch(`/api/assets/${encodeURIComponent(assetId)}/metadata`)
-    .then(async (response) => {
-      if (!response.ok) {
-        return undefined;
-      }
-
-      const body = (await response.json()) as AssetMetadataResponse;
-      const size = {
-        width: body.width,
-        height: body.height
-      };
-
-      if (body.id !== assetId || !isUsableImageSize(size)) {
-        return undefined;
-      }
-
-      rememberAssetMetadata(assetId, size);
-      return size;
-    })
-    .catch(() => undefined)
-    .finally(() => {
-      assetMetadataRequests.delete(assetId);
-    });
-
-  assetMetadataRequests.set(assetId, request);
-  return request;
 }
 
 function findCanvasImageShape(editor: Editor, record: GenerationRecord): TLShapeId | undefined {
@@ -2387,6 +2461,50 @@ function fileNameWithImageExtension(name: string, mimeType: string): string {
 
   const extension = mimeType.split("/")[1]?.replace("jpeg", "jpg") || "png";
   return `${name}.${extension}`;
+}
+
+/** "asset.png" -> "asset-annotated.png": drops the original extension so the name never doubles up. */
+function annotatedReferenceFileName(name: string): string {
+  return fileNameWithImageExtension(`${name.replace(/\.(png|jpe?g|webp|gif)$/iu, "")}-annotated`, "image/png");
+}
+
+function getAssetMimeType(asset: TLAsset | undefined): string | undefined {
+  return asset?.type === "image" && typeof asset.props.mimeType === "string" ? asset.props.mimeType : undefined;
+}
+
+function isReadableReferenceSource(sourceUrl: string, asset: TLAsset | undefined): boolean {
+  const assetMimeType = getAssetMimeType(asset);
+  if (assetMimeType && !isSupportedReferenceImageType(assetMimeType)) {
+    return false;
+  }
+
+  if (sourceUrl.startsWith("data:")) {
+    const mimeType = /^data:([^;,]+)/iu.exec(sourceUrl)?.[1];
+    return Boolean(mimeType && isSupportedReferenceImageType(mimeType));
+  }
+
+  if (sourceUrl.startsWith("blob:")) {
+    return true;
+  }
+
+  try {
+    return new URL(sourceUrl, window.location.origin).origin === window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+function getReferenceName(asset: TLAsset | undefined, sourceUrl: string): string {
+  if (asset?.type === "image" && asset.props.name) {
+    return asset.props.name;
+  }
+
+  try {
+    const pathname = new URL(sourceUrl, window.location.origin).pathname;
+    return pathname.split("/").filter(Boolean).at(-1) || "reference-image";
+  } catch {
+    return "reference-image";
+  }
 }
 
 function isSupportedReferenceImageType(mimeType: string): boolean {
@@ -2461,6 +2579,48 @@ async function readStoredReferenceImage(assetId: string, signal: AbortSignal, t:
   };
 }
 
+/** Loads the normalized mask saved with a generation record so a rerun can reuse it. */
+async function readGenerationMaskDataUrl(generationId: string, signal: AbortSignal): Promise<string> {
+  const response = await fetch(`/api/generations/${encodeURIComponent(generationId)}/mask`, { signal });
+  if (!response.ok) {
+    throw new Error("Generation mask is not available.");
+  }
+
+  const body = (await response.json()) as unknown;
+  if (!isRecord(body) || typeof body.maskDataUrl !== "string" || !body.maskDataUrl.startsWith("data:image/png;base64,")) {
+    throw new Error("Generation mask response is invalid.");
+  }
+
+  return body.maskDataUrl;
+}
+
+/**
+ * Mask requests require the reference image to have exactly the mask dimensions. Stored references
+ * keep the original file size, which can be larger than the working size used to draw the mask.
+ */
+async function fitReferenceImageToMask(reference: ReferenceImageInput, maskDataUrl: string): Promise<ReferenceImageInput> {
+  const [referenceImage, maskImage] = await Promise.all([loadImage(reference.dataUrl), loadImage(maskDataUrl)]);
+  if (referenceImage.naturalWidth === maskImage.naturalWidth && referenceImage.naturalHeight === maskImage.naturalHeight) {
+    return reference;
+  }
+
+  const canvas = document.createElement("canvas");
+  canvas.width = maskImage.naturalWidth;
+  canvas.height = maskImage.naturalHeight;
+  const context = canvas.getContext("2d");
+  if (!context) {
+    throw new Error("Canvas 2D is not available.");
+  }
+
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = "high";
+  context.drawImage(referenceImage, 0, 0, canvas.width, canvas.height);
+  return {
+    dataUrl: canvas.toDataURL("image/png"),
+    fileName: fileNameWithImageExtension(reference.fileName ?? "reference", "image/png")
+  };
+}
+
 function agentWebSocketUrl(connectionId?: string | null, runId?: string | null, conversationId?: string | null): string {
   const url = new URL("/api/agent/ws", window.location.href);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -2489,27 +2649,76 @@ function agentReferenceLabel(reference: ReferenceSelectionItem, index: number, t
   return t("agentReferenceFallbackLabel", { index: index + 1 });
 }
 
+/**
+ * Planning only needs enough pixels to recognize the product. Full-resolution files stay on the
+ * server and are used by the executor, so the WebSocket frame never carries the originals.
+ */
+async function downscaleReferenceForPlanning(dataUrl: string): Promise<{ dataUrl: string; mimeType: string }> {
+  if (dataUrl.length > 8 * 1024 * 1024) {
+    const image = await loadImage(dataUrl);
+    const scale = Math.min(1, AGENT_VISION_MAX_EDGE / Math.max(image.naturalWidth, image.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const context = canvas.getContext("2d");
+    if (!context) {
+      throw new Error("Canvas 2D is not available.");
+    }
+    context.fillStyle = "#ffffff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.imageSmoothingEnabled = true;
+    context.imageSmoothingQuality = "high";
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    return {
+      dataUrl: canvas.toDataURL("image/jpeg", 0.85),
+      mimeType: "image/jpeg"
+    };
+  }
+
+  return {
+    dataUrl,
+    mimeType: /^data:([^;,]+)/u.exec(dataUrl)?.[1] ?? "image/png"
+  };
+}
+
 async function buildAgentSelectedReferences(input: {
   references: ReferenceSelectionItem[];
   t: Translate;
 }): Promise<AgentSelectedCanvasReference[]> {
   const controller = new AbortController();
-  return Promise.all(
+  const references = await Promise.all(
     input.references.slice(0, MAX_AGENT_SELECTED_REFERENCES).map(async (reference, index) => {
-      const readableReference = await readReferenceImage(reference, controller.signal, input.t);
+      // Stored canvas assets already exist on the server; send only their IDs and let the
+      // backend attach a bounded vision preview. External references still need their bytes.
+      const readableReference = reference.localAssetId
+        ? undefined
+        : await readReferenceImage(reference, controller.signal, input.t).then((readable) =>
+            downscaleReferenceForPlanning(readable.dataUrl).then((planning) => ({
+              ...readable,
+              ...planning
+            }))
+          );
+
       const selectedReference: AgentSelectedCanvasReference = {
         id: `selected-${index + 1}`,
         assetId: agentReferenceAssetId(reference, index),
         label: agentReferenceLabel(reference, index, input.t),
         width: Math.round(reference.width),
         height: Math.round(reference.height),
-        mimeType: readableReference.mimeType,
-        dataUrl: readableReference.dataUrl
+        mimeType: readableReference?.mimeType,
+        dataUrl: readableReference?.dataUrl
       };
 
       return selectedReference;
     })
   );
+
+  const dataBytes = references.reduce((total, reference) => total + (reference.dataUrl?.length ?? 0), 0);
+  if (dataBytes > MAX_AGENT_REFERENCE_DATA_BYTES) {
+    throw new Error(input.t("agentReferencePayloadTooLarge", { max: 24 }));
+  }
+
+  return references;
 }
 
 function parseAgentServerEvent(data: MessageEvent["data"]): AgentServerEvent | undefined {
@@ -2972,9 +3181,12 @@ function AgentHistoryDialog({
   formatDateTime,
   isDetailLoading,
   isLoading,
+  isLoadingMore,
+  hasMore,
   isRestoringDisabled,
   onClose,
   onCopyTrace,
+  onLoadMore,
   onRestore,
   onSelectConversation,
   selectedConversationId,
@@ -2986,15 +3198,30 @@ function AgentHistoryDialog({
   formatDateTime: (value: string, options?: Intl.DateTimeFormatOptions) => string;
   isDetailLoading: boolean;
   isLoading: boolean;
+  isLoadingMore: boolean;
+  hasMore: boolean;
   isRestoringDisabled: boolean;
   onClose: () => void;
   onCopyTrace: (conversation: AgentConversation) => void;
+  onLoadMore: () => void;
   onRestore: (conversation: AgentConversation) => void;
   onSelectConversation: (conversationId: string) => void;
   selectedConversationId: string | null;
   summaries: AgentConversationSummary[];
   t: Translate;
 }) {
+  const loadMoreControl = hasMore ? (
+    <button
+      className="agent-history-list__load-more"
+      data-testid="agent-history-load-more"
+      disabled={isLoadingMore}
+      type="button"
+      onClick={onLoadMore}
+    >
+      {isLoadingMore ? t("agentHistoryLoadingMore") : t("agentHistoryLoadMore")}
+    </button>
+  ) : null;
+
   return (
     <div className="agent-history-backdrop app-modal-backdrop" data-testid="agent-history-dialog" role="presentation" onClick={onClose}>
       <section
@@ -3033,29 +3260,35 @@ function AgentHistoryDialog({
                 <span>{t("agentHistoryLoading")}</span>
               </div>
             ) : summaries.length === 0 ? (
-              <div className="agent-history-empty">
-                <MessageCirclePlus className="size-5" aria-hidden="true" />
-                <strong>{t("agentHistoryEmptyTitle")}</strong>
-                <span>{t("agentHistoryEmptyCopy")}</span>
-              </div>
+              <>
+                <div className="agent-history-empty">
+                  <MessageCirclePlus className="size-5" aria-hidden="true" />
+                  <strong>{hasMore ? t("agentHistoryEmptyPageTitle") : t("agentHistoryEmptyTitle")}</strong>
+                  <span>{hasMore ? t("agentHistoryEmptyPageCopy") : t("agentHistoryEmptyCopy")}</span>
+                </div>
+                {loadMoreControl}
+              </>
             ) : (
-              summaries.map((summary) => (
-                <button
-                  aria-pressed={summary.id === selectedConversationId}
-                  className="agent-history-list__item"
-                  data-selected={summary.id === selectedConversationId}
-                  key={summary.id}
-                  type="button"
-                  onClick={() => onSelectConversation(summary.id)}
-                >
-                  <span className="agent-history-list__item-title">{summary.title}</span>
-                  <span className="agent-history-list__item-preview">{summary.lastMessagePreview ?? t("agentHistoryNoPreview")}</span>
-                  <span className="agent-history-list__item-meta">
-                    {t("agentHistoryMessageCount", { count: summary.messageCount })}
-                    <time dateTime={summary.updatedAt}>{formatDateTime(summary.updatedAt, { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" })}</time>
-                  </span>
-                </button>
-              ))
+              <>
+                {summaries.map((summary) => (
+                  <button
+                    aria-pressed={summary.id === selectedConversationId}
+                    className="agent-history-list__item"
+                    data-selected={summary.id === selectedConversationId}
+                    key={summary.id}
+                    type="button"
+                    onClick={() => onSelectConversation(summary.id)}
+                  >
+                    <span className="agent-history-list__item-title">{summary.title}</span>
+                    <span className="agent-history-list__item-preview">{summary.lastMessagePreview ?? t("agentHistoryNoPreview")}</span>
+                    <span className="agent-history-list__item-meta">
+                      {t("agentHistoryMessageCount", { count: summary.messageCount })}
+                      <time dateTime={summary.updatedAt}>{formatDateTime(summary.updatedAt, { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" })}</time>
+                    </span>
+                  </button>
+                ))}
+                {loadMoreControl}
+              </>
             )}
           </aside>
 
@@ -3406,12 +3639,14 @@ function TopNavigation({
   onOpenProviderConfig,
   route,
   onNavigate,
+  onPreloadCanvas,
   onPreloadGallery,
   onPreloadPool
 }: {
   onOpenProviderConfig: () => void;
   route: AppRoute;
   onNavigate: (route: AppRoute) => void;
+  onPreloadCanvas: () => void;
   onPreloadGallery: () => void;
   onPreloadPool: () => void;
 }) {
@@ -3449,6 +3684,8 @@ function TopNavigation({
               data-active={route === "canvas"}
               data-testid="nav-canvas"
               href="/canvas"
+              onFocus={onPreloadCanvas}
+              onMouseEnter={onPreloadCanvas}
               onClick={(event) => {
                 event.preventDefault();
                 onNavigate("canvas");
@@ -3527,16 +3764,6 @@ function LanguageSwitcher() {
       ))}
     </div>
   );
-}
-
-function CanvasThemeSync({ onChange }: { onChange: (isDarkMode: boolean) => void }) {
-  const isDarkMode = useIsDarkMode();
-
-  useEffect(() => {
-    onChange(isDarkMode);
-  }, [isDarkMode, onChange]);
-
-  return null;
 }
 
 function providerStatusDetails(authStatus: AuthStatusResponse | null, isAuthLoading: boolean, t: Translate): {
@@ -3956,38 +4183,8 @@ function PromptFavoritesFloatingPanel({
 
 export function App() {
   const { formatDateTime, locale, setLocale, t } = useI18n();
-  const tldrawLocale = tldrawLocaleForLocale(locale);
-  const [tldrawUserPreferences, setTldrawUserPreferences] = useState<TLUserPreferences>(() => ({
-    id: TLDRAW_USER_ID,
-    isSnapMode: CANVAS_DEFAULT_SNAP_MODE,
-    locale: tldrawLocale
-  }));
-  useEffect(() => {
-    setTldrawUserPreferences((currentPreferences) =>
-      currentPreferences.locale === tldrawLocale ? currentPreferences : { ...currentPreferences, locale: tldrawLocale }
-    );
-  }, [tldrawLocale]);
-  const syncTldrawUserPreferences = useCallback(
-    (preferences: TLUserPreferences) => {
-      setTldrawUserPreferences({
-        ...preferences,
-        id: TLDRAW_USER_ID,
-        isSnapMode: preferences.isSnapMode ?? CANVAS_DEFAULT_SNAP_MODE,
-        locale: preferences.locale ?? tldrawLocale
-      });
-
-      const nextLocale = localeForTldrawLocale(preferences.locale);
-      if (nextLocale && nextLocale !== locale) {
-        setLocale(nextLocale);
-      }
-    },
-    [locale, setLocale, tldrawLocale]
-  );
-  const tldrawUser = useTldrawUser({
-    userPreferences: tldrawUserPreferences,
-    setUserPreferences: syncTldrawUserPreferences
-  });
   const [route, setRoute] = useState<AppRoute>(() => routeFromLocation());
+  const [hasOpenedCanvas, setHasOpenedCanvas] = useState(false);
   const shouldAutoOpenCanvasRef = useRef(route !== "gallery");
   const [panelTab, setPanelTab] = useState<PanelTab>("manual");
   const [generationMode, setGenerationMode] = useState<GenerationMode>("text");
@@ -3998,14 +4195,22 @@ export function App() {
   const [sizePresetId, setSizePresetId] = useState(DEFAULT_SIZE.presetId);
   const [width, setWidth] = useState(DEFAULT_SIZE.width);
   const [height, setHeight] = useState(DEFAULT_SIZE.height);
+  const [matchReferenceSize, setMatchReferenceSize] = useState(true);
   const [count, setCount] = useState<GenerationCount>(1);
+  const [countInputValue, setCountInputValue] = useState("");
   const [quality, setQuality] = useState<ImageQuality>(DEFAULT_IMAGE_QUALITY);
   const [outputFormat, setOutputFormat] = useState<OutputFormat>("png");
+  const [transparentBackground, setTransparentBackground] = useState(false);
   const [activeGenerationCount, setActiveGenerationCount] = useState(0);
   const [isProjectLoaded, setIsProjectLoaded] = useState(false);
+  const [isProjectLoadFailed, setIsProjectLoadFailed] = useState(false);
+  const [projectLoadAttempt, setProjectLoadAttempt] = useState(0);
   const [projectSnapshot, setProjectSnapshot] = useState<PersistedSnapshot | undefined>();
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("loading");
+  const [hasProjectSaveConflict, setHasProjectSaveConflict] = useState(false);
   const [saveError, setSaveError] = useState("");
+  const [projectDraftCandidate, setProjectDraftCandidate] = useState<ProjectDraftCandidate | null>(null);
+  const [projectDraftRecovered, setProjectDraftRecovered] = useState(false);
   const [generationError, setGenerationError] = useState("");
   const [generationMessage, setGenerationMessage] = useState("");
   const [generationWarning, setGenerationWarning] = useState("");
@@ -4021,6 +4226,7 @@ export function App() {
   const [isHistoryExpanded, setIsHistoryExpanded] = useState(false);
   const [isMobileDrawer, setIsMobileDrawer] = useState(false);
   const [isAiPanelOpen, setIsAiPanelOpen] = useState(false);
+  const [isSidePanelCollapsed, setIsSidePanelCollapsed] = useState(false);
   const [isStorageDialogOpen, setIsStorageDialogOpen] = useState(false);
   const [isProviderConfigDialogOpen, setIsProviderConfigDialogOpen] = useState(false);
   const [isAgentSkillDialogOpen, setIsAgentSkillDialogOpen] = useState(false);
@@ -4039,30 +4245,57 @@ export function App() {
   const [isStorageSaving, setIsStorageSaving] = useState(false);
   const [isStorageTesting, setIsStorageTesting] = useState(false);
   const [referenceSelection, setReferenceSelection] = useState<ReferenceSelection>(() => missingReferenceSelection(t));
+  // Mask and markup drafts saved from the dialog editors, keyed by the local asset id of the image.
+  const [maskDrafts, setMaskDrafts] = useState<Record<string, MaskEditorSaveResult>>({});
+  const [markupDrafts, setMarkupDrafts] = useState<Record<string, SketchBoardSaveResult>>({});
+  const [imageEditorTarget, setImageEditorTarget] = useState<ImageEditorTarget | null>(null);
+  const [isCanvasMaskPainting, setIsCanvasMaskPainting] = useState(false);
+  const [isCanvasMarkupAnnotating, setIsCanvasMarkupAnnotating] = useState(false);
+  // The image a canvas paint or markup session was started for. Newly drawn shapes select
+  // themselves, so the session keeps targeting this image until it ends.
+  const [canvasEditLock, setCanvasEditLock] = useState<ReferenceSelectionItem | null>(null);
+  const canvasEditLockRef = useRef<ReferenceSelectionItem | null>(null);
+  canvasEditLockRef.current = canvasEditLock;
+  const [canvasEditShapeIds, setCanvasEditShapeIds] = useState<CanvasEditShapeIds>({ maskStrokes: [], markup: [] });
+  const [ignoreCanvasMaskOnce, setIgnoreCanvasMaskOnce] = useState(false);
+  const [ignoreCanvasMarkupOnce, setIgnoreCanvasMarkupOnce] = useState(false);
+  // Number of selected canvas images, tracked in every mode so text mode can suggest references.
+  const [selectedImageCount, setSelectedImageCount] = useState(0);
+  const [isPreparingReference, setIsPreparingReference] = useState(false);
+  const isPreparingReferenceRef = useRef(false);
   const [agentSizePresetId, setAgentSizePresetId] = useState(DEFAULT_SIZE_PRESET.id);
   const [agentWidth, setAgentWidth] = useState(DEFAULT_SIZE_PRESET.width);
   const [agentHeight, setAgentHeight] = useState(DEFAULT_SIZE_PRESET.height);
   const [agentQuality, setAgentQuality] = useState<ImageQuality>(DEFAULT_IMAGE_QUALITY);
   const [agentOutputFormat, setAgentOutputFormat] = useState<OutputFormat>("png");
+  const [agentImageTextMode, setAgentImageTextMode] = useState<AgentImageTextMode>(readStoredAgentImageTextMode());
   const [agentInput, setAgentInput] = useState("");
   const [agentConfig, setAgentConfig] = useState<AgentLlmConfigView | null>(null);
   const [isAgentConfigLoading, setIsAgentConfigLoading] = useState(true);
   const [agentConfigError, setAgentConfigError] = useState("");
   const [agentMessages, setAgentMessages] = useState<AgentChatMessage[]>([]);
-  const [currentAgentConversationId, setCurrentAgentConversationId] = useState<string | null>(null);
+  const [currentAgentConversationId, setCurrentAgentConversationId] = useState<string | null>(() =>
+    readStoredAgentConversationId()
+  );
   const [isAgentHistoryOpen, setIsAgentHistoryOpen] = useState(false);
   const [agentHistorySummaries, setAgentHistorySummaries] = useState<AgentConversationSummary[]>([]);
   const [selectedAgentHistoryId, setSelectedAgentHistoryId] = useState<string | null>(null);
   const [selectedAgentConversation, setSelectedAgentConversation] = useState<AgentConversation | null>(null);
   const [isAgentHistoryLoading, setIsAgentHistoryLoading] = useState(false);
+  const [isAgentHistoryLoadingMore, setIsAgentHistoryLoadingMore] = useState(false);
+  const [agentHistoryNextCursor, setAgentHistoryNextCursor] = useState<string | null>(null);
+  const [agentHistoryHasMore, setAgentHistoryHasMore] = useState(false);
   const [isAgentHistoryDetailLoading, setIsAgentHistoryDetailLoading] = useState(false);
   const [agentHistoryError, setAgentHistoryError] = useState("");
+  const [hasAgentConversationConflict, setHasAgentConversationConflict] = useState(false);
   const [copiedAgentMessageId, setCopiedAgentMessageId] = useState<string | null>(null);
   const [expandedThinkingMessageIds, setExpandedThinkingMessageIds] = useState<string[]>([]);
   const [agentTraceEntries, setAgentTraceEntries] = useState<AgentTraceEntry[]>([]);
   const [isAgentTraceOpen, setIsAgentTraceOpen] = useState(false);
   const [isAgentTraceCopied, setIsAgentTraceCopied] = useState(false);
-  const [agentRunStatus, setAgentRunStatus] = useState<AgentRunStatus>("idle");
+  const [agentRunStatus, setAgentRunStatus] = useState<AgentRunStatus>(() =>
+    readStoredAgentRunSession() || readRecoverableAgentRun() ? "connecting" : "idle"
+  );
   const [agentReferenceSelection, setAgentReferenceSelection] = useState<AgentReferenceSelection>(() => emptyAgentReferenceSelection(t));
   const [agentThinkingType, setAgentThinkingType] = useState<AgentThinkingType>("enabled");
   const [agentReasoningEffort, setAgentReasoningEffort] = useState<AgentReasoningEffort>("high");
@@ -4071,27 +4304,53 @@ export function App() {
   const canvasShellRef = useRef<HTMLElement | null>(null);
   const panelCloseButtonRef = useRef<HTMLButtonElement | null>(null);
   const editorRef = useRef<Editor | null>(null);
+  const canvasStageHelpersRef = useRef<CanvasStageHelpers | null>(null);
   const generationModeRef = useRef<GenerationMode>("text");
   const activeGenerationsRef = useRef<Map<string, ActiveGenerationTask>>(new Map());
   const agentRequestRef = useRef(0);
+  const tRef = useRef(t);
+  tRef.current = t;
+  const handleAgentServerEventRef = useRef<(event: AgentServerEvent) => void>(() => undefined);
   const agentSocketRef = useRef<WebSocket | null>(null);
   const agentSocketOpenPromiseRef = useRef<Promise<WebSocket> | null>(null);
   const agentSocketPingTimerRef = useRef<number | undefined>();
   const agentSocketReconnectTimerRef = useRef<number | undefined>();
   const agentSocketReconnectDeadlineRef = useRef<number | undefined>();
   const agentSocketReconnectDelayRef = useRef(AGENT_SOCKET_RECONNECT_INITIAL_MS);
-  const agentConnectionIdRef = useRef<string | null>(null);
-  const activeAgentRunIdRef = useRef<string | null>(null);
+  const [initialAgentRunSession] = useState<StoredAgentRunSession | null>(() => readStoredAgentRunSession());
+  const agentConnectionIdRef = useRef<string | null>(initialAgentRunSession?.connectionId ?? null);
+  const activeAgentRunIdRef = useRef<string | null>(initialAgentRunSession?.runId ?? null);
+  const resumeAgentRunIdRef = useRef<string | null>(initialAgentRunSession?.runId ?? null);
   const currentAgentConversationIdRef = useRef<string | null>(null);
   currentAgentConversationIdRef.current = currentAgentConversationId;
+  const agentMessagesRef = useRef<AgentChatMessage[]>([]);
+  agentMessagesRef.current = agentMessages;
+  const selectedAgentHistoryIdRef = useRef<string | null>(null);
+  selectedAgentHistoryIdRef.current = selectedAgentHistoryId;
+  const agentHistoryDetailAbortRef = useRef<AbortController | null>(null);
   const agentTraceEntriesRef = useRef<AgentTraceEntry[]>([]);
   agentTraceEntriesRef.current = agentTraceEntries;
   const agentHistorySaveTimerRef = useRef<number | undefined>();
   const agentHistorySaveRequestRef = useRef(0);
+  const agentConversationRevisionRef = useRef<number | null>(null);
+  const agentConversationConflictRef = useRef(false);
+  const agentConversationConflictIdRef = useRef<string | null>(null);
   const agentTranscriptRef = useRef<HTMLElement | null>(null);
   const agentOutputPlacementCountsRef = useRef<Map<string, number>>(new Map());
   const agentJobPlaceholdersRef = useRef<Map<string, AgentJobPlaceholderSet>>(new Map());
   const pendingAgentSelectedReferencesRef = useRef<Map<string, AgentSelectedCanvasReference[]>>(new Map());
+  const pendingAgentAssetPreviewsRef = useRef<Extract<AgentServerEvent, { type: "asset_preview" }>[]>([]);
+  const agentRestorePendingRef = useRef(false);
+  const didInitializeAgentRestoreRef = useRef(false);
+  if (!didInitializeAgentRestoreRef.current) {
+    didInitializeAgentRestoreRef.current = true;
+    agentRestorePendingRef.current = Boolean(
+      readStoredAgentRunSession() ||
+        readStoredAgentConversationId() ||
+        readRecoverableAgentRun() ||
+        readAgentConversationRecovery()
+    );
+  }
   const agentPlanSelectedReferencesRef = useRef<Map<string, AgentSelectedCanvasReference[]>>(new Map());
   const agentPlaceholderRequestRef = useRef(0);
   const agentCopyResetTimerRef = useRef<number | undefined>();
@@ -4099,11 +4358,51 @@ export function App() {
   const agentPlanCreatedRunIdsRef = useRef<Set<string>>(new Set());
   const agentUserInputRunIdsRef = useRef<Set<string>>(new Set());
   const saveTimerRef = useRef<number | undefined>();
+  const projectIdRef = useRef("default");
+  const needsProjectSaveAfterDraftRef = useRef(false);
+  // Serializes project PUT requests and keeps the newest snapshot waiting behind the request in flight.
+  const projectSaveInFlightRef = useRef(false);
+  const pendingProjectSaveRef = useRef<PendingProjectSave | null>(null);
+  const projectUpdatedAtRef = useRef<string | undefined>(undefined);
+  const projectSaveConflictRef = useRef(false);
+  const projectSaveAbortRef = useRef<AbortController | null>(null);
+  const projectSaveSupersededRef = useRef(false);
+  const projectKeepaliveSaveRef = useRef<Promise<void> | null>(null);
+  const agentConversationSaveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const generationPollingErrorsRef = useRef<Map<string, string>>(new Map());
+  const agentHistoryListAbortRef = useRef<AbortController | null>(null);
+  const isAgentHistoryOpenRef = useRef(false);
+  isAgentHistoryOpenRef.current = isAgentHistoryOpen;
+  const flushPendingSavesRef = useRef<() => void>(() => undefined);
+  flushPendingSavesRef.current = () => {
+    const activeRunId = activeAgentRunIdRef.current;
+    if (activeRunId) {
+      writeRecoverableAgentRun({
+        runId: activeRunId,
+        conversationId: currentAgentConversationIdRef.current ?? undefined,
+        connectionId: agentConnectionIdRef.current ?? undefined
+      });
+    } else {
+      writeRecoverableAgentRun(null);
+    }
+    writeAgentConversationRecovery(
+      currentAgentConversationIdRef.current,
+      agentMessagesRef.current
+    );
+    flushPendingProjectSave(editorRef.current, true);
+    if (agentHistorySaveTimerRef.current !== undefined) {
+      window.clearTimeout(agentHistorySaveTimerRef.current);
+      agentHistorySaveTimerRef.current = undefined;
+      const conversationId = currentAgentConversationIdRef.current;
+      if (conversationId && agentMessagesRef.current.length > 0) {
+        void saveAgentConversationNow(conversationId, agentMessagesRef.current, agentTraceEntriesRef.current, { keepalive: true });
+      }
+    }
+  };
   const codexPollTimerRef = useRef<number | undefined>();
   const favoriteCopyTimerRef = useRef<number | undefined>();
-  const canvasGalleryAssetIdsRef = useRef<Set<string>>(new Set());
-  const saveRequestRef = useRef(0);
   const isGenerating = activeGenerationCount > 0;
+  const saveErrorText = isProjectLoadFailed ? t("projectLoadFailed") : saveError;
   const hasGenerationProvider = authStatus?.provider === "openai" || authStatus?.provider === "codex";
   const isAgentRunning = agentRunStatus === "connecting" || agentRunStatus === "running";
   const agentRunStatusLabel = t("agentRunStatus", { status: agentRunStatus });
@@ -4124,6 +4423,14 @@ export function App() {
     }),
     [agentReasoningEffort, agentThinkingType]
   );
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(AGENT_IMAGE_TEXT_MODE_STORAGE_KEY, agentImageTextMode);
+    } catch {
+      // Ignore storage failures; the choice stays for this session.
+    }
+  }, [agentImageTextMode]);
+
   const agentDefaults = useMemo(
     () => ({
       size: {
@@ -4159,27 +4466,64 @@ export function App() {
   const promptValidationMessage = prompt.trim() ? "" : t("promptRequired");
   const dimensionValidationMessage = sizeValidationMessage(width, height, t, locale);
   const isReferenceMode = generationMode === "reference";
-  const isReferenceReady = isReferenceMode && referenceSelection.status === "ready";
+  const isCanvasEditSessionActive = isCanvasMaskPainting || isCanvasMarkupAnnotating;
+  // The single image that mask and markup tools apply to.
+  // While a session is active the locked image stays the target even if a newly generated image
+  // (or another shape) becomes the current selection.
+  const canvasEditTarget: ReferenceSelectionItem | null = isCanvasEditSessionActive
+    ? canvasEditLock
+    : referenceSelection.status === "ready" && referenceSelection.references.length === 1
+      ? referenceSelection.references[0]
+      : null;
+  // While a canvas session is active, drawing selects the new shape instead of the image. The
+  // locked image then still counts as the reference so the panel and the generate button stay usable.
+  const effectiveReferenceSelection: ReferenceSelection =
+    isReferenceMode && isCanvasEditSessionActive && canvasEditTarget
+      ? { status: "ready", references: [canvasEditTarget], hint: t("canvasEditSessionHint") }
+      : isReferenceMode && referenceSelection.status !== "ready" && canvasEditTarget
+        ? { status: "ready", references: [canvasEditTarget], hint: t("canvasEditSessionHint") }
+        : referenceSelection;
+  const isReferenceReady = isReferenceMode && effectiveReferenceSelection.status === "ready";
+  const primaryReference =
+    effectiveReferenceSelection.status === "ready" ? effectiveReferenceSelection.references[0] : undefined;
+  const referenceSizeTarget = primaryReference
+    ? referenceGenerationSize(primaryReference.width, primaryReference.height)
+    : undefined;
+  const isMatchingReferenceSize = isReferenceReady && matchReferenceSize && referenceSizeTarget !== undefined;
   const referenceValidationMessage = isReferenceMode && !isReferenceReady ? referenceSelection.hint : "";
+  const canvasEditTargetAssetId = canvasEditTarget?.localAssetId;
+  const maskDraft = canvasEditTargetAssetId ? maskDrafts[canvasEditTargetAssetId] : undefined;
+  const markupDraft = canvasEditTargetAssetId ? markupDrafts[canvasEditTargetAssetId] : undefined;
+  // Canvas strokes and marks cannot be aligned with a rotated image, so they are left out.
+  const canvasEditSupportsShapes = Boolean(canvasEditTarget) && canvasEditTarget?.isRotated !== true;
+  const canvasMaskStrokeCount = canvasEditShapeIds.maskStrokes.length;
+  const canvasMarkupShapeCount = canvasEditShapeIds.markup.length;
+  const maskSource: CanvasEditSource = maskDraft
+    ? "dialog"
+    : canvasEditSupportsShapes && !ignoreCanvasMaskOnce && canvasMaskStrokeCount > 0
+      ? "canvas"
+      : null;
+  const markupSource: CanvasEditSource = markupDraft
+    ? "dialog"
+    : canvasEditSupportsShapes && !ignoreCanvasMarkupOnce && canvasMarkupShapeCount > 0
+      ? "canvas"
+      : null;
+  useEffect(() => {
+    if (!isMatchingReferenceSize || referenceSizeTarget === undefined) {
+      return;
+    }
+    setWidth(referenceSizeTarget.width);
+    setHeight(referenceSizeTarget.height);
+    syncSizeSelection(referenceSizeTarget.width, referenceSizeTarget.height);
+    // Keep the preset controls meaningful if the user turns matching off. Exact matrix
+    // matches are already handled by syncSizeSelection; this also covers custom sizes.
+    setResolutionPresetId(resolutionPresetIdForSize(referenceSizeTarget));
+    setAspectRatioPresetId(aspectRatioPresetIdForSize(referenceSizeTarget.width, referenceSizeTarget.height));
+  }, [isMatchingReferenceSize, referenceSizeTarget?.width, referenceSizeTarget?.height]);
+
   const validationMessage = promptValidationMessage || dimensionValidationMessage || referenceValidationMessage;
   const shouldShowValidation = Boolean(validationMessage);
   const canGenerate = !validationMessage;
-  const tldrawComponents = useMemo(
-    () =>
-      ({
-        InFrontOfTheCanvas: () => (
-          <>
-            <CanvasThemeSync onChange={setIsCanvasDarkMode} />
-            <CanvasResolutionBadgeOverlay />
-            <CanvasImageOpenOverlay />
-          </>
-        ),
-        SnapIndicator: CanvasSnapIndicator,
-        StylePanel: null
-      }) satisfies TLComponents,
-    []
-  );
-
   const navigateToRoute = useCallback((nextRoute: AppRoute, options: { replace?: boolean } = {}): void => {
     if (!options.replace) {
       shouldAutoOpenCanvasRef.current = false;
@@ -4209,6 +4553,9 @@ export function App() {
       setOutputFormat("png");
       setCount(1);
       setGenerationMode("text");
+      setIsCanvasMaskPainting(false);
+      setIsCanvasMarkupAnnotating(false);
+      setCanvasEditLock(null);
       setPanelTab("manual");
       setGenerationError("");
       setGenerationWarning("");
@@ -4224,7 +4571,6 @@ export function App() {
   );
   const hiddenHistoryCount = Math.max(0, generationHistory.length - HISTORY_COLLAPSED_LIMIT);
   const hasAdditionalHistory = hiddenHistoryCount > 0;
-  const isExtendedCountSelected = EXTENDED_GENERATION_COUNTS.includes(count);
   const deferredFavoritePanelQuery = useDeferredValue(favoritePanelQuery);
   const promptFavoriteGroupCounts = useMemo(
     () => countPromptFavoritesByGroup(promptFavoriteItems),
@@ -4287,37 +4633,146 @@ export function App() {
     }
   }, [locale, t]);
 
-  const saveProjectSnapshot = useCallback(async (editor: Editor): Promise<void> => {
-    const requestId = saveRequestRef.current + 1;
-    saveRequestRef.current = requestId;
+  const saveProjectSnapshot = useCallback(async (editor: Editor, options: { keepalive?: boolean } = {}): Promise<void> => {
+    const draftSavedAt = Date.now();
+    const snapshot = filterLoadingPlaceholdersFromSnapshot(editor.getSnapshot());
+    void saveProjectDraft({
+      projectId: projectIdRef.current,
+      snapshot,
+      baseUpdatedAt: projectUpdatedAtRef.current ?? null,
+      savedAt: draftSavedAt
+    });
+
+    if (projectKeepaliveSaveRef.current) {
+      // A pagehide keepalive save may still be landing; serialize behind it so revision checks stay stable.
+      await projectKeepaliveSaveRef.current;
+    }
+    if (projectSaveConflictRef.current) {
+      setSaveStatus("error");
+      setSaveError(t("autosaveConflict"));
+      return;
+    }
+
+    const nextSave = {
+      snapshot,
+      keepalive: options.keepalive === true,
+      draftSavedAt
+    };
     setSaveStatus("saving");
     setSaveError("");
 
-    try {
-      const response = await fetch("/api/project", {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          snapshot: filterLoadingPlaceholdersFromSnapshot(editor.getSnapshot())
-        })
-      });
+    if (projectSaveInFlightRef.current) {
+      if (nextSave.keepalive) {
+        // The page is leaving; abort the older request and send the newest snapshot now instead
+        // of parking it in a queue that will never run.
+        projectSaveSupersededRef.current = true;
+        projectSaveAbortRef.current?.abort("superseded_by_keepalive");
+        pendingProjectSaveRef.current = null;
+        const keepaliveSave = sendProjectSnapshot(nextSave.snapshot, true, projectUpdatedAtRef.current).then(
+          (result) => {
+            if (result.ok) {
+              if (result.updatedAt) {
+                projectUpdatedAtRef.current = result.updatedAt;
+              }
+              void removeProjectDraft(projectIdRef.current, nextSave.draftSavedAt);
+              if (document.visibilityState === "visible") {
+                setSaveStatus("saved");
+                setSaveError("");
+              }
+            } else if (result.conflict) {
+              projectSaveConflictRef.current = true;
+              setHasProjectSaveConflict(true);
+              if (document.visibilityState === "visible") {
+                setSaveStatus("error");
+                setSaveError(t("autosaveConflict"));
+              }
+            } else if (!result.aborted && document.visibilityState === "visible") {
+              setSaveStatus("error");
+              setSaveError(t("autosaveFailed"));
+            }
+          }
+        );
+        projectKeepaliveSaveRef.current = keepaliveSave;
+        void keepaliveSave.finally(() => {
+          if (projectKeepaliveSaveRef.current === keepaliveSave) {
+            projectKeepaliveSaveRef.current = null;
+          }
+        });
+        return;
+      }
+      // A PUT is already in flight. Keep only the newest snapshot so stale saves can never land after it.
+      pendingProjectSaveRef.current = nextSave;
+      return;
+    }
 
-      if (!response.ok) {
-        throw new Error(`Project save failed with ${response.status}`);
+    projectSaveInFlightRef.current = true;
+    let saveToSend: PendingProjectSave | null = nextSave;
+    let lastSaveSucceeded = false;
+    while (saveToSend) {
+      const controller = new AbortController();
+      projectSaveAbortRef.current = controller;
+      const result = await sendProjectSnapshot(
+        saveToSend.snapshot,
+        saveToSend.keepalive,
+        projectUpdatedAtRef.current,
+        controller.signal
+      );
+      if (projectSaveAbortRef.current === controller) {
+        projectSaveAbortRef.current = null;
+      }
+      lastSaveSucceeded = result.ok;
+      if (result.ok) {
+        if (result.updatedAt) {
+          projectUpdatedAtRef.current = result.updatedAt;
+        }
+        void removeProjectDraft(projectIdRef.current, saveToSend.draftSavedAt);
+        setProjectDraftRecovered(false);
+      } else if (result.conflict) {
+        projectSaveConflictRef.current = true;
+        setHasProjectSaveConflict(true);
+        pendingProjectSaveRef.current = null;
+        break;
       }
 
-      if (saveRequestRef.current === requestId) {
-        setSaveStatus("saved");
-      }
-    } catch {
-      if (saveRequestRef.current === requestId) {
-        setSaveStatus("error");
-        setSaveError(t("autosaveFailed"));
-      }
+      saveToSend = pendingProjectSaveRef.current;
+      pendingProjectSaveRef.current = null;
+    }
+    projectSaveInFlightRef.current = false;
+    const wasSuperseded = projectSaveSupersededRef.current;
+    projectSaveSupersededRef.current = false;
+
+    // Edits made while saving still have a debounced save of their own, so they stay "pending".
+    if (saveTimerRef.current !== undefined || wasSuperseded) {
+      return;
+    }
+
+    if (projectSaveConflictRef.current) {
+      setSaveStatus("error");
+      setSaveError(t("autosaveConflict"));
+    } else if (lastSaveSucceeded) {
+      setSaveStatus("saved");
+    } else {
+      setSaveStatus("error");
+      setSaveError(t("autosaveFailed"));
     }
   }, [t]);
+
+  const flushPendingProjectSave = useCallback((editor: Editor | null, keepalive: boolean): void => {
+    if (!editor) {
+      return;
+    }
+    // The debounce timer may already be gone while a newer snapshot waits behind an in-flight
+    // PUT. Both states mean the editor has unsaved work that must leave on pagehide.
+    if (saveTimerRef.current === undefined && pendingProjectSaveRef.current === null) {
+      return;
+    }
+
+    if (saveTimerRef.current !== undefined) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = undefined;
+    }
+    void saveProjectSnapshot(editor, { keepalive });
+  }, [saveProjectSnapshot]);
 
   const panelStatus = useMemo<PanelStatus | null>(() => {
     if (isGenerating) {
@@ -4418,8 +4873,80 @@ export function App() {
       window.clearTimeout(agentTraceCopyResetTimerRef.current);
       window.clearTimeout(codexPollTimerRef.current);
       window.clearTimeout(favoriteCopyTimerRef.current);
+      agentHistoryListAbortRef.current?.abort();
+      agentHistoryDetailAbortRef.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    const shell = canvasShellRef.current;
+    if (!shell) {
+      return;
+    }
+
+    // Kept as a DOM attribute instead of React state so starting a drag does not re-render the
+    // whole app. See canvas.css: image shapes get a compositor hint only while interacting.
+    const startInteracting = (): void => {
+      shell.dataset.canvasInteracting = "true";
+    };
+    const stopInteracting = (): void => {
+      delete shell.dataset.canvasInteracting;
+    };
+    shell.addEventListener("pointerdown", startInteracting);
+    window.addEventListener("pointerup", stopInteracting);
+    window.addEventListener("pointercancel", stopInteracting);
+    window.addEventListener("blur", stopInteracting);
+    return () => {
+      shell.removeEventListener("pointerdown", startInteracting);
+      window.removeEventListener("pointerup", stopInteracting);
+      window.removeEventListener("pointercancel", stopInteracting);
+      window.removeEventListener("blur", stopInteracting);
+      delete shell.dataset.canvasInteracting;
+    };
+  }, []);
+
+  useEffect(() => {
+    // Reads the refs at event time so both listeners stay registered exactly once under StrictMode.
+    const handlePageLeave = (): void => {
+      flushPendingSavesRef.current();
+    };
+    const handlePageShow = (event: PageTransitionEvent): void => {
+      if (!event.persisted) {
+        return;
+      }
+      // A back/forward-cache restore does not remount the editor, so save whatever the keepalive
+      // request could not finish while the page was hidden.
+      const editor = editorRef.current;
+      if (editor) {
+        void saveProjectSnapshot(editor);
+      }
+    };
+    const handleVisibilityChange = (): void => {
+      if (document.visibilityState !== "hidden") {
+        return;
+      }
+      const editor = editorRef.current;
+      if (!editor) {
+        return;
+      }
+      void saveProjectDraft({
+        projectId: projectIdRef.current,
+        snapshot: filterLoadingPlaceholdersFromSnapshot(editor.getSnapshot()),
+        baseUpdatedAt: projectUpdatedAtRef.current ?? null
+      });
+    };
+
+    window.addEventListener("pagehide", handlePageLeave);
+    window.addEventListener("beforeunload", handlePageLeave);
+    window.addEventListener("pageshow", handlePageShow);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.removeEventListener("pagehide", handlePageLeave);
+      window.removeEventListener("beforeunload", handlePageLeave);
+      window.removeEventListener("pageshow", handlePageShow);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [saveProjectSnapshot]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -4427,6 +4954,7 @@ export function App() {
     async function loadProject(): Promise<void> {
       setSaveStatus("loading");
       setSaveError("");
+      const draftPromise = loadProjectDraft(projectIdRef.current).catch(() => null);
 
       try {
         const response = await fetch("/api/project", {
@@ -4438,23 +4966,80 @@ export function App() {
         }
 
         const project = (await response.json()) as ProjectState;
-        const snapshot = filterLoadingPlaceholdersFromSnapshot(project.snapshot);
-        if (isPersistedSnapshot(snapshot)) {
-          setProjectSnapshot(snapshot);
+        if (controller.signal.aborted) {
+          return;
         }
+
+        projectIdRef.current = project.id || "default";
+        const draft = await draftPromise;
+        if (controller.signal.aborted) {
+          return;
+        }
+
+        const serverSnapshot = filterLoadingPlaceholdersFromSnapshot(project.snapshot);
+        const draftSnapshot = draft ? filterLoadingPlaceholdersFromSnapshot(draft.snapshot) : undefined;
+        const canRestoreDraft =
+          Boolean(draft) &&
+          Boolean(draftSnapshot) &&
+          isPersistedSnapshot(draftSnapshot) &&
+          draft?.baseUpdatedAt === project.updatedAt;
+
+        if (canRestoreDraft && draftSnapshot) {
+          setProjectSnapshot(draftSnapshot);
+          needsProjectSaveAfterDraftRef.current = true;
+          setProjectDraftCandidate(null);
+          setProjectDraftRecovered(true);
+          setSaveStatus("pending");
+        } else {
+          if (isPersistedSnapshot(serverSnapshot)) {
+            setProjectSnapshot(serverSnapshot);
+          }
+          setProjectDraftCandidate(null);
+          setProjectDraftRecovered(false);
+          setSaveStatus("saved");
+        }
+
+        if (
+          draft &&
+          draftSnapshot &&
+          isPersistedSnapshot(draftSnapshot) &&
+          !canRestoreDraft
+        ) {
+          setProjectDraftCandidate({
+            snapshot: draftSnapshot,
+            savedAt: draft.savedAt,
+            baseUpdatedAt: draft.baseUpdatedAt
+          });
+        } else if (draft && !draftSnapshot) {
+          void removeProjectDraft(projectIdRef.current);
+        }
+
+        projectUpdatedAtRef.current = project.updatedAt;
+        projectSaveConflictRef.current = false;
+        setHasProjectSaveConflict(false);
         setGenerationHistory(project.history);
-        setSaveStatus("saved");
+        // The editable canvas and its autosave only start once the saved project has been read.
+        setIsProjectLoaded(true);
       } catch {
         if (controller.signal.aborted) {
           return;
         }
 
-        setSaveStatus("error");
-        setSaveError(t("projectLoadFailed"));
-      } finally {
-        if (!controller.signal.aborted) {
-          setIsProjectLoaded(true);
+        const draft = await draftPromise;
+        if (!controller.signal.aborted && draft) {
+          const draftSnapshot = filterLoadingPlaceholdersFromSnapshot(draft.snapshot);
+          if (isPersistedSnapshot(draftSnapshot)) {
+            setProjectDraftCandidate({
+              snapshot: draftSnapshot,
+              savedAt: draft.savedAt,
+              baseUpdatedAt: draft.baseUpdatedAt
+            });
+          }
         }
+
+        // Never mount a blank canvas over a project that could not be read: autosave would overwrite it.
+        setIsProjectLoadFailed(true);
+        setSaveStatus("error");
       }
     }
 
@@ -4463,6 +5048,130 @@ export function App() {
     return () => {
       controller.abort();
     };
+  }, [projectLoadAttempt]);
+
+  // Restore the last Agent conversation and, when the tab reloaded during a run, reconnect to
+  // the server-side run so pending plan/asset events are delivered instead of orphaned.
+  useEffect(() => {
+    const sessionRun = readStoredAgentRunSession();
+    const sessionConversationId = currentAgentConversationIdRef.current;
+    const recoverableCandidate = sessionRun ? null : readRecoverableAgentRun();
+    // A duplicated tab can have a different session conversation. Never attach another
+    // conversation's run to it, or its messages would be written into the wrong transcript.
+    const recoverableRun =
+      recoverableCandidate?.conversationId &&
+      sessionConversationId &&
+      recoverableCandidate.conversationId !== sessionConversationId
+        ? null
+        : recoverableCandidate;
+    const conversationRecovery = readAgentConversationRecovery();
+    const storedRun = sessionRun ?? recoverableRun;
+    const recoverableConversationId = recoverableRun?.conversationId;
+    const recoveryConversationId = conversationRecovery?.conversationId;
+    const conversationId =
+      currentAgentConversationIdRef.current ??
+      recoverableConversationId ??
+      recoveryConversationId ??
+      null;
+    if (!storedRun && !conversationId) {
+      return;
+    }
+    if ((recoverableConversationId || recoveryConversationId) && !currentAgentConversationIdRef.current) {
+      const nextConversationId = recoverableConversationId ?? recoveryConversationId;
+      if (nextConversationId) {
+        currentAgentConversationIdRef.current = nextConversationId;
+        writeStoredAgentConversationId(nextConversationId);
+        setCurrentAgentConversationId(nextConversationId);
+      }
+    }
+
+    let cancelled = false;
+
+    void (async () => {
+      if (conversationId) {
+        let conversation: AgentConversation | undefined;
+        try {
+          const response = await fetch(`/api/agent-conversations/${encodeURIComponent(conversationId)}`, {
+            signal: AbortSignal.timeout(10_000)
+          });
+          if (response.ok) {
+            conversation = (await response.json()) as AgentConversation;
+          }
+        } catch {
+          // A missing conversation should not block reconnecting to an active run.
+        }
+
+        const serverUpdatedAt = conversation ? Date.parse(conversation.updatedAt) : 0;
+        const recoveryMatches =
+          conversationRecovery?.conversationId === conversationId &&
+          (!conversation ||
+            !Number.isFinite(serverUpdatedAt) ||
+            conversationRecovery.savedAt > serverUpdatedAt);
+        if (!cancelled && currentAgentConversationIdRef.current === conversationId) {
+          agentConversationRevisionRef.current = conversation?.revision ?? null;
+        }
+        if (
+          !cancelled &&
+          agentMessagesRef.current.length === 0 &&
+          currentAgentConversationIdRef.current === conversationId
+        ) {
+          if (recoveryMatches && conversationRecovery) {
+            setAgentMessages(
+              agentChatMessagesFromConversation(conversationRecovery.messages, {
+                terminalizeRunningPlans: !storedRun,
+                terminalMessage: tRef.current("agentRestoredRunExpired")
+              })
+            );
+            setAgentTraceEntries(conversation?.trace ?? []);
+          } else if (conversation && Array.isArray(conversation.messages)) {
+            setAgentMessages(
+              agentChatMessagesFromConversation(conversation.messages, {
+                terminalizeRunningPlans: !storedRun,
+                terminalMessage: tRef.current("agentRestoredRunExpired")
+              })
+            );
+            setAgentTraceEntries(conversation.trace ?? []);
+            clearAgentConversationRecovery(conversationId);
+          }
+        }
+      }
+
+      if (cancelled) {
+        return;
+      }
+
+      agentRestorePendingRef.current = false;
+      flushPendingAgentAssetPreviews();
+
+      if (!storedRun) {
+        return;
+      }
+
+      if (activeAgentRunIdRef.current && activeAgentRunIdRef.current !== storedRun.runId) {
+        return;
+      }
+
+      activeAgentRunIdRef.current = storedRun.runId;
+      resumeAgentRunIdRef.current = storedRun.runId;
+      agentConnectionIdRef.current = storedRun.connectionId ?? agentConnectionIdRef.current;
+      setAgentRunStatus("connecting");
+      try {
+        await ensureAgentSocket();
+        if (!cancelled && activeAgentRunIdRef.current === storedRun.runId) {
+          setAgentRunStatus("running");
+        }
+      } catch {
+        if (!cancelled) {
+          failAgentSocketReconnect(storedRun.runId);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // Run once on mount; the socket/reconnect logic owns later lifecycle changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -4523,18 +5232,40 @@ export function App() {
     if (!currentAgentConversationId || agentMessages.length === 0) {
       return;
     }
+    if (hasActiveAgentConversationConflict()) {
+      return;
+    }
 
-    window.clearTimeout(agentHistorySaveTimerRef.current);
+    // Maximum-wait throttle: streaming deltas must not keep resetting the timer forever.
+    if (agentHistorySaveTimerRef.current !== undefined) {
+      return;
+    }
+
     agentHistorySaveTimerRef.current = window.setTimeout(() => {
       agentHistorySaveTimerRef.current = undefined;
-      void saveAgentConversationNow(currentAgentConversationId, agentMessages, agentTraceEntriesRef.current);
+      if (!currentAgentConversationIdRef.current) {
+        return;
+      }
+      void saveAgentConversationNow(
+        currentAgentConversationIdRef.current,
+        agentMessagesRef.current,
+        agentTraceEntriesRef.current
+      );
     }, AGENT_HISTORY_SAVE_DEBOUNCE_MS);
+  }, [agentMessages, agentTraceEntries, currentAgentConversationId]);
 
+  useEffect(() => {
     return () => {
       window.clearTimeout(agentHistorySaveTimerRef.current);
       agentHistorySaveTimerRef.current = undefined;
     };
-  }, [agentMessages, agentTraceEntries, currentAgentConversationId]);
+  }, [currentAgentConversationId]);
+
+  useEffect(() => {
+    if (route === "canvas" && hasGenerationProvider) {
+      setHasOpenedCanvas(true);
+    }
+  }, [hasGenerationProvider, route]);
 
   useEffect(() => {
     if (isAuthLoading || !authStatus || route === "gallery" || route === "pool") {
@@ -4908,7 +5639,7 @@ export function App() {
     );
 
     if (generationMode === "reference" && editor) {
-      const nextSelection = resolveReferenceSelection(editor, t);
+      const nextSelection = resolveReferenceSelection(editor, tRef.current);
       setReferenceSelection((currentSelection) =>
         areReferenceSelectionsEqual(currentSelection, nextSelection) ? currentSelection : nextSelection
       );
@@ -4920,28 +5651,342 @@ export function App() {
     );
   }, [generationMode, t]);
 
+  const exitCanvasEditSession = useCallback((): void => {
+    // Shapes drawn during the session selected themselves; put the image back in charge so it
+    // stays the reference and its strokes and marks remain visible in the panel.
+    const editor = editorRef.current;
+    const lock = canvasEditLockRef.current;
+    if (editor && lock && editor.getShape(lock.shapeId)) {
+      // `select` also works for shapes nested in a frame or group.
+      editor.select(lock.shapeId);
+    }
+
+    setIsCanvasMaskPainting(false);
+    setIsCanvasMarkupAnnotating(false);
+    setCanvasEditLock(null);
+  }, []);
+
+  // "Ignore once" belongs to one image; changing the target starts a fresh choice.
+  useEffect(() => {
+    setIgnoreCanvasMaskOnce(false);
+    setIgnoreCanvasMarkupOnce(false);
+  }, [canvasEditTarget?.shapeId]);
+
+  // A canvas paint or markup session cannot continue once its image is gone.
+  useEffect(() => {
+    if (isCanvasEditSessionActive && !canvasEditLock) {
+      exitCanvasEditSession();
+    }
+  }, [canvasEditLock, exitCanvasEditSession, isCanvasEditSessionActive]);
+
+  // "Paint on canvas": the draw tool gets a noticeable style and strokes painted during the
+  // session are tagged as mask strokes. The tag is added before the shape is created so it is part
+  // of the shape record and survives undo/redo.
+  useEffect(() => {
+    const editor = editorRef.current;
+    const lock = canvasEditLockRef.current;
+    if (!isCanvasMaskPainting || !editor || !lock) {
+      return;
+    }
+
+    const lockShapeId = lock.shapeId;
+    const previousToolId = editor.getCurrentToolId();
+    const previousStyles = editor.getInstanceState().stylesForNextShape;
+    const previousOpacity = editor.getInstanceState().opacityForNextShape;
+    canvasStageHelpersRef.current?.applyMaskPaintStyles(editor);
+    editor.setOpacityForNextShapes(0.55, { history: "ignore" });
+    editor.setCurrentTool("draw");
+
+    const disposeBeforeCreate = editor.sideEffects.registerBeforeCreateHandler("shape", (shape) => {
+      // Only strokes painted with the draw tool are mask strokes; duplicating or pasting another
+      // draw shape while the session runs must not tag it.
+      if (shape.type !== "draw" || editor.getCurrentToolId() !== "draw") {
+        return shape;
+      }
+
+      const parent = editor.getShape(lockShapeId);
+      if (!parent) {
+        return shape;
+      }
+      const point = editor.getPointInShapeSpace(parent, { x: shape.x, y: shape.y });
+      return {
+        ...shape,
+        parentId: lockShapeId,
+        x: point.x,
+        y: point.y,
+        rotation: shape.rotation - editor.getShapePageTransform(parent).rotation(),
+        meta: {
+          ...shape.meta,
+          [GENERATION_MASK_META_KEY]: true,
+          [GENERATION_MASK_TARGET_META_KEY]: lockShapeId
+        }
+      };
+    });
+
+    const removeStrokeListener = editor.store.listen(
+      (entry) => {
+        let didCompleteStroke = false;
+        for (const shape of Object.values(entry.changes.added)) {
+          didCompleteStroke =
+            didCompleteStroke || (shape.typeName === "shape" && shape.type === "draw" && shape.props.isComplete === true);
+        }
+        for (const [from, to] of Object.values(entry.changes.updated)) {
+          didCompleteStroke = didCompleteStroke || (isCompleteMaskStroke(to) && !isCompleteMaskStroke(from));
+        }
+
+        // The finished stroke selected itself; selecting the image again keeps it as the reference.
+        const selectedShapes = editor.getSelectedShapes();
+        if (
+          didCompleteStroke &&
+          selectedShapes.length > 0 &&
+          selectedShapes.every((shape) => isGenerationMaskShape(shape))
+        ) {
+          editor.select(lockShapeId);
+        }
+      },
+      {
+        source: "user",
+        scope: "document"
+      }
+    );
+
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") {
+        exitCanvasEditSession();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      removeStrokeListener();
+      disposeBeforeCreate();
+      editor.updateInstanceState(
+        { stylesForNextShape: previousStyles, opacityForNextShape: previousOpacity },
+        { history: "ignore" }
+      );
+      // The tool is only restored when the user did not pick another one in the meantime.
+      if (editor.getCurrentToolId() === "draw") {
+        editor.setCurrentTool(previousToolId);
+      }
+    };
+  }, [exitCanvasEditSession, isCanvasMaskPainting]);
+
+  // "Annotate on canvas" starts with the arrow tool; any toolbar tool can be used afterwards.
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!isCanvasMarkupAnnotating || !editor) {
+      return;
+    }
+
+    const lock = canvasEditLockRef.current;
+    if (!lock) {
+      return;
+    }
+
+    const previousToolId = editor.getCurrentToolId();
+    editor.setCurrentTool("arrow");
+    const disposeBeforeCreate = editor.sideEffects.registerBeforeCreateHandler("shape", (shape) => {
+      if (
+        shape.type === "image" ||
+        shape.type === "video" ||
+        shape.type === "embed" ||
+        shape.type === "bookmark" ||
+        shape.type === "agent-plan-node" ||
+        shape.type === "generation-placeholder"
+      ) {
+        return shape;
+      }
+
+      const parent = editor.getShape(lock.shapeId);
+      if (!parent) {
+        return shape;
+      }
+      const point = editor.getPointInShapeSpace(parent, { x: shape.x, y: shape.y });
+      return {
+        ...shape,
+        parentId: lock.shapeId,
+        x: point.x,
+        y: point.y,
+        rotation: shape.rotation - editor.getShapePageTransform(parent).rotation(),
+        meta: {
+          ...shape.meta,
+          [GENERATION_MARKUP_META_KEY]: true,
+          [GENERATION_MARKUP_TARGET_META_KEY]: lock.shapeId
+        }
+      };
+    });
+
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") {
+        exitCanvasEditSession();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      disposeBeforeCreate();
+      if (editor.getCurrentToolId() === "arrow") {
+        editor.setCurrentTool(previousToolId);
+      }
+    };
+  }, [exitCanvasEditSession, isCanvasMarkupAnnotating]);
+
+  function reparentCanvasEditShapes(editor: Editor): void {
+    const groups = new Map<string, TLShapeId[]>();
+    const retargeted: { id: TLShapeId; meta: Record<string, unknown> }[] = [];
+    for (const shape of editor.getCurrentPageShapes()) {
+      const target =
+        shape.meta?.[GENERATION_MASK_TARGET_META_KEY] ?? shape.meta?.[GENERATION_MARKUP_TARGET_META_KEY];
+      if (typeof target !== "string") {
+        continue;
+      }
+
+      const currentParent = editor.getShape(shape.parentId);
+      if (currentParent?.type === "image" && shape.parentId !== target) {
+        // Duplicating/pasting an annotated image can leave copied annotations under the new
+        // image with the old target meta. Adopt the actual parent instead of stealing them back.
+        retargeted.push({
+          id: shape.id,
+          meta: {
+            ...shape.meta,
+            ...(shape.meta?.[GENERATION_MASK_TARGET_META_KEY] !== undefined
+              ? { [GENERATION_MASK_TARGET_META_KEY]: shape.parentId }
+              : {}),
+            ...(shape.meta?.[GENERATION_MARKUP_TARGET_META_KEY] !== undefined
+              ? { [GENERATION_MARKUP_TARGET_META_KEY]: shape.parentId }
+              : {})
+          }
+        });
+        continue;
+      }
+
+      if (shape.parentId === target) {
+        continue;
+      }
+      const parent = editor.getShape(target as TLShapeId);
+      if (parent?.type !== "image") {
+        continue;
+      }
+      const ids = groups.get(target) ?? [];
+      ids.push(shape.id);
+      groups.set(target, ids);
+    }
+
+    if (groups.size === 0 && retargeted.length === 0) {
+      return;
+    }
+
+    editor.run(
+      () => {
+        for (const [target, ids] of groups) {
+          editor.reparentShapes(ids, target as TLShapeId);
+        }
+        if (retargeted.length > 0) {
+          editor.updateShapes(
+            retargeted.map((item) => ({
+              id: item.id,
+              type: editor.getShape(item.id)?.type ?? "draw",
+              meta: item.meta
+            })) as unknown as TLShapePartial<TLShape>[]
+          );
+        }
+      },
+      { history: "ignore" }
+    );
+  }
+
+  const handleCanvasStageHelpers = useCallback((helpers: CanvasStageHelpers) => {
+    canvasStageHelpersRef.current = helpers;
+  }, []);
+
   const handleEditorMount = useCallback((editor: Editor) => {
     editorRef.current = editor;
+    if (!agentRestorePendingRef.current) {
+      flushPendingAgentAssetPreviews();
+    }
+    // Older snapshots store the asset URL on image shapes, which makes tldraw draw its own white
+    // hyperlink button in addition to the app's open-original button. Clear it once per mount.
+    const linkedImages = editor
+      .getCurrentPageShapes()
+      .filter((shape): shape is TLImageShape => shape.type === "image" && Boolean((shape as TLImageShape).props.url));
+    if (linkedImages.length > 0) {
+      editor.run(
+        () => {
+          editor.updateShapes(
+            linkedImages.map((shape) => ({ id: shape.id, type: "image" as const, props: { url: "" } }))
+          );
+        },
+        { history: "ignore" }
+      );
+    }
     if (!editor.user.getIsSnapMode()) {
       editor.user.updateUserPreferences({ isSnapMode: true });
     }
 
     let referenceSelectionFrame: number | undefined;
     const commitReferenceSelection = (): void => {
-      const nextAgentSelection = resolveAgentReferenceSelection(editor, t);
+      const nextAgentSelection = resolveAgentReferenceSelection(editor, tRef.current);
       setAgentReferenceSelection((currentSelection) =>
         areAgentReferenceSelectionsEqual(currentSelection, nextAgentSelection) ? currentSelection : nextAgentSelection
       );
+      syncCanvasEditState();
 
       if (generationModeRef.current !== "reference") {
         return;
       }
 
-      const nextSelection = resolveReferenceSelection(editor, t);
+      const nextSelection = resolveReferenceSelection(editor, tRef.current);
       setReferenceSelection((currentSelection) =>
         areReferenceSelectionsEqual(currentSelection, nextSelection) ? currentSelection : nextSelection
       );
     };
+    // Keeps the mask stroke and markup counts for the edited image up to date. The image is the
+    // single selected image, or the locked image of a running canvas paint or markup session.
+    function syncCanvasEditState(): void {
+      const selectedShapes = editor.getSelectedShapes();
+      setSelectedImageCount(selectedShapes.reduce((count, shape) => count + (shape.type === "image" ? 1 : 0), 0));
+
+      const lock = canvasEditLockRef.current;
+      const lockShape = lock ? editor.getShape(lock.shapeId) : undefined;
+      if (lock && lockShape?.type !== "image") {
+        setCanvasEditLock(null);
+      }
+
+      const selectedShape = selectedShapes.length === 1 ? selectedShapes[0] : undefined;
+      const imageShape = selectedShape?.type === "image" ? selectedShape : lockShape?.type === "image" ? lockShape : undefined;
+      if (!imageShape) {
+        setCanvasEditShapeIds((current) => (current.maskStrokes.length === 0 && current.markup.length === 0 ? current : { maskStrokes: [], markup: [] }));
+        return;
+      }
+
+      const nextShapeIds = collectCanvasEditShapeIds(editor, imageShape);
+      setCanvasEditShapeIds((current) => (areCanvasEditShapeIdsEqual(current, nextShapeIds) ? current : nextShapeIds));
+
+      if (lock && lockShape === imageShape) {
+        const bounds = editor.getShapePageBounds(imageShape.id);
+        const isRotated = isCanvasEditUnsupported(editor, imageShape);
+        const nextLock: ReferenceSelectionItem = {
+          ...lock,
+          isRotated,
+          canvasX: bounds?.x ?? imageShape.x,
+          canvasY: bounds?.y ?? imageShape.y,
+          canvasWidth: bounds?.w ?? imageShape.props.w,
+          canvasHeight: bounds?.h ?? imageShape.props.h
+        };
+        if (
+          nextLock.isRotated !== lock.isRotated ||
+          nextLock.canvasX !== lock.canvasX ||
+          nextLock.canvasY !== lock.canvasY ||
+          nextLock.canvasWidth !== lock.canvasWidth ||
+          nextLock.canvasHeight !== lock.canvasHeight
+        ) {
+          canvasEditLockRef.current = nextLock;
+          setCanvasEditLock(nextLock);
+        }
+      }
+    }
     const updateReferenceSelection = (): void => {
       if (referenceSelectionFrame !== undefined) {
         return;
@@ -4952,19 +5997,8 @@ export function App() {
         commitReferenceSelection();
       });
     };
-    const syncDeletedCanvasImagesToGallery = (): void => {
-      const previousAssetIds = canvasGalleryAssetIdsRef.current;
-      const currentAssetIds = getCanvasImageAssetIds(editor);
-      canvasGalleryAssetIdsRef.current = currentAssetIds;
-
-      const removedAssetIds = [...previousAssetIds].filter((assetId) => !currentAssetIds.has(assetId));
-      if (removedAssetIds.length > 0) {
-        void deleteGalleryRecordsForCanvasAssetIds(removedAssetIds);
-      }
-    };
     const handleEditorChange = (): void => {
       updateReferenceSelection();
-      syncDeletedCanvasImagesToGallery();
     };
 
     const removeListener = editor.store.listen(
@@ -4973,6 +6007,7 @@ export function App() {
         setSaveStatus((status) => (status === "pending" ? status : "pending"));
         setSaveError((error) => (error ? "" : error));
         saveTimerRef.current = window.setTimeout(() => {
+          saveTimerRef.current = undefined;
           void saveProjectSnapshot(editor);
         }, AUTOSAVE_DEBOUNCE_MS);
       },
@@ -4985,14 +6020,28 @@ export function App() {
       source: "all",
       scope: "all"
     });
+    reparentCanvasEditShapes(editor);
     editor.on("change", handleEditorChange);
     deleteAgentPlanNodes(editor);
-    canvasGalleryAssetIdsRef.current = getCanvasImageAssetIds(editor);
     commitReferenceSelection();
     recoverActiveGenerationPolling(editor);
+    if (needsProjectSaveAfterDraftRef.current) {
+      needsProjectSaveAfterDraftRef.current = false;
+      void saveProjectSnapshot(editor);
+    }
+    let draftsCancelled = false;
+    void loadEditDrafts(getCanvasImageAssetIds(editor)).then((loaded) => {
+      if (draftsCancelled) {
+        return;
+      }
+      setMaskDrafts((current) => ({ ...loaded.maskDrafts, ...current }));
+      setMarkupDrafts((current) => ({ ...loaded.markupDrafts, ...current }));
+    }).catch(() => undefined);
 
     return () => {
-      window.clearTimeout(saveTimerRef.current);
+      draftsCancelled = true;
+      // The editor is torn down right after this cleanup, so a debounced save must not be dropped here.
+      flushPendingProjectSave(editor, false);
       if (referenceSelectionFrame !== undefined) {
         window.cancelAnimationFrame(referenceSelectionFrame);
       }
@@ -5003,7 +6052,87 @@ export function App() {
       removeReferenceStoreListener();
       removeListener();
     };
-  }, [saveProjectSnapshot, t]);
+  }, [flushPendingProjectSave, saveProjectSnapshot, t]);
+
+  function retryProjectLoad(): void {
+    setIsProjectLoadFailed(false);
+    setProjectLoadAttempt((attempt) => attempt + 1);
+  }
+
+  function discardProjectDraftCandidate(): void {
+    const candidate = projectDraftCandidate;
+    setProjectDraftCandidate(null);
+    setProjectDraftRecovered(false);
+    if (candidate) {
+      void removeProjectDraft(projectIdRef.current, candidate.savedAt);
+    }
+  }
+
+  async function restoreProjectDraftCandidate(): Promise<void> {
+    const candidate = projectDraftCandidate;
+    if (!candidate) {
+      return;
+    }
+
+    if (!candidate.baseUpdatedAt) {
+      setSaveError(t("projectDraftCannotRestore"));
+      return;
+    }
+
+    const editor = editorRef.current;
+    if (!editor) {
+      // The server project could not be read. Mount the local draft with its known base revision;
+      // the next save still performs the normal CAS check.
+      projectUpdatedAtRef.current = candidate.baseUpdatedAt;
+      projectSaveConflictRef.current = false;
+      setHasProjectSaveConflict(false);
+      setProjectSnapshot(candidate.snapshot);
+      needsProjectSaveAfterDraftRef.current = true;
+      setProjectDraftCandidate(null);
+      setProjectDraftRecovered(true);
+      setIsProjectLoadFailed(false);
+      setSaveStatus("pending");
+      setIsProjectLoaded(true);
+      return;
+    }
+
+    let latestServerUpdatedAt = projectUpdatedAtRef.current;
+    try {
+      const response = await fetch("/api/project", {
+        signal: AbortSignal.timeout(10_000)
+      });
+      if (response.ok) {
+        const project = (await response.json()) as ProjectState;
+        latestServerUpdatedAt = project.updatedAt;
+      }
+    } catch {
+      // Use the known revision; a concurrent writer will produce the normal conflict response.
+    }
+
+    projectSaveAbortRef.current?.abort("restoring_local_draft");
+    if (saveTimerRef.current !== undefined) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = undefined;
+    }
+    pendingProjectSaveRef.current = null;
+    projectSaveConflictRef.current = false;
+    projectUpdatedAtRef.current = latestServerUpdatedAt ?? candidate.baseUpdatedAt;
+    setHasProjectSaveConflict(false);
+    setSaveError("");
+
+    try {
+      editor.loadSnapshot(candidate.snapshot as TLEditorSnapshot, { forceOverwriteSessionState: true });
+      editor.selectNone();
+    } catch {
+      setSaveError(t("projectDraftRestoreFailed"));
+      return;
+    }
+
+    setProjectDraftCandidate(null);
+    setProjectDraftRecovered(true);
+    setSaveStatus("pending");
+    void saveProjectSnapshot(editor);
+  }
 
   function applySizeSelection(
     nextResolutionPresetId: ResolutionPresetId,
@@ -5059,8 +6188,34 @@ export function App() {
     syncSizeSelection(width, nextHeight);
   }
 
-  function applyPromptStarter(starter: string): void {
+  function selectGenerationCount(value: number): void {
+    setCount(value);
+    setCountInputValue("");
+  }
+
+  function updateGenerationCountInput(value: string): void {
+    setCountInputValue(value);
+    const parsed = Number.parseInt(value, 10);
+    if (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= MAX_GENERATION_COUNT) {
+      setCount(parsed);
+    }
+  }
+
+  function commitGenerationCountInput(): void {
+    const parsed = Number.parseInt(countInputValue, 10);
+    const nextCount = Number.isSafeInteger(parsed)
+      ? Math.min(MAX_GENERATION_COUNT, Math.max(1, parsed))
+      : count;
+    setCount(nextCount);
+    setCountInputValue(nextCount === 1 || nextCount === 2 || nextCount === 4 || nextCount === 8 ? "" : String(nextCount));
+  }
+
+  function applyPromptStarter(starter: string, transparentBackground: boolean): void {
     setPrompt(starter);
+    setTransparentBackground(transparentBackground);
+    if (transparentBackground) {
+      setOutputFormat("png");
+    }
     setGenerationError("");
     setGenerationMessage("");
     setGenerationWarning("");
@@ -5101,6 +6256,10 @@ export function App() {
     if (editor && livePlaceholderSet.placements.length > 0) {
       void saveProjectSnapshot(editor);
     }
+    // The new image selected itself; a running canvas session would silently switch its target.
+    if (insertedCount > 0 && isCanvasEditSessionActive) {
+      exitCanvasEditSession();
+    }
     const failedCount =
       record.outputs.filter((output) => output.status === "failed").length +
       Math.max(0, livePlaceholderSet.placements.length - record.outputs.length);
@@ -5122,6 +6281,12 @@ export function App() {
 
     if (record.status === "failed" || record.status === "cancelled") {
       setGenerationError(generationFailureMessage(record, t));
+      return;
+    }
+
+    // The record finished, but none of its placeholders could be turned into an image on the canvas.
+    if ((record.status === "succeeded" || record.status === "partial") && !(editor && findCanvasImageShape(editor, record))) {
+      setGenerationWarning(t("generationCompletedNoPlaceholders"));
     }
   }
 
@@ -5165,20 +6330,35 @@ export function App() {
         }
 
         await preloadGenerationRecordPreviews(record, task.controller.signal);
+        clearGenerationPollingError(recordId);
         finishPolledGeneration(record, task.placeholderSet, notify);
         activeGenerationsRef.current.delete(recordId);
         setActiveGenerationCount(activeGenerationsRef.current.size);
         return;
       } catch (error) {
         if (task.controller.signal.aborted) {
+          generationPollingErrorsRef.current.delete(recordId);
           return;
         }
 
         if (notify) {
-          setGenerationError(error instanceof Error ? error.message : t("generationErrorDefault"));
+          // Track the error per task so a later success can clear it without touching newer messages.
+          const pollingError = error instanceof Error ? error.message : t("generationErrorDefault");
+          generationPollingErrorsRef.current.set(recordId, pollingError);
+          setGenerationError(pollingError);
         }
       }
     }
+  }
+
+  function clearGenerationPollingError(recordId: string): void {
+    const pollingError = generationPollingErrorsRef.current.get(recordId);
+    if (pollingError === undefined) {
+      return;
+    }
+
+    generationPollingErrorsRef.current.delete(recordId);
+    setGenerationError((current) => (current === pollingError ? "" : current));
   }
 
   function recoverActiveGenerationPolling(editor: Editor | null = editorRef.current): void {
@@ -5193,7 +6373,15 @@ export function App() {
         return;
       }
 
-      if (placeholderSet && isTerminalGenerationRecord(record)) {
+      // A record that is still being polled finishes through its own poller. Anything else only needs
+      // a finish while a placeholder is still waiting for its result, so terminal records with only
+      // failed placeholders left are never finished a second time.
+      if (
+        !activeGenerationsRef.current.has(record.id) &&
+        placeholderSet &&
+        isTerminalGenerationRecord(record) &&
+        hasPendingGenerationPlaceholderWork(editor, record, placeholderSet)
+      ) {
         finishPolledGeneration(record, placeholderSet, false);
       }
     });
@@ -5268,7 +6456,8 @@ export function App() {
         size: input.size,
         quality: input.quality,
         outputFormat: input.outputFormat,
-        count: input.count
+        count: input.count,
+        transparentBackground: input.transparentBackground
       };
 
       if (requestMode === "reference" && referenceForRequest) {
@@ -5276,12 +6465,16 @@ export function App() {
         if (referenceForRequest.referenceAssetIds?.length) {
           requestBody.referenceAssetIds = referenceForRequest.referenceAssetIds;
         }
+        if (referenceForRequest.maskDataUrl) {
+          requestBody.maskDataUrl = referenceForRequest.maskDataUrl;
+        }
       }
 
       const response = await fetch(requestMode === "reference" ? "/api/images/edit" : "/api/images/generate", {
         method: "POST",
         headers: {
-          "Content-Type": "application/json"
+          "Content-Type": "application/json",
+          "X-Client-Request-Id": generationId
         },
         body: JSON.stringify(requestBody),
         signal: controller.signal
@@ -5350,6 +6543,112 @@ export function App() {
     }
   }
 
+  /**
+   * Builds the reference input for an edit request. Mask and markup are applied to a single image
+   * only, in this order: dialog mask, canvas mask, dialog markup, canvas markup, plain references.
+   */
+  async function prepareReferenceRequest(references: ReferenceSelectionItem[], signal: AbortSignal): Promise<PreparedReferenceRequest> {
+    const plainReferenceInput = async (): Promise<PreparedReferenceRequest> => {
+      const referenceAssetIds = referenceAssetIdsForSelection({ status: "ready", references, hint: "" });
+      if (
+        references.length > 0 &&
+        references.every((reference) => reference.localAssetId) &&
+        referenceAssetIds?.length === references.length
+      ) {
+        return {
+          referenceInput: {
+            referenceImages: references.map((reference) => ({
+              dataUrl: LOCAL_REFERENCE_PLACEHOLDER_DATA_URL,
+              fileName: fileNameWithImageExtension(reference.name, "image/png")
+            })),
+            referenceAssetIds
+          },
+          usesMarkup: false
+        };
+      }
+
+      return {
+        referenceInput: {
+          referenceImages: await Promise.all(references.map((reference) => readReferenceImage(reference, signal, t))),
+          referenceAssetIds
+        },
+        usesMarkup: false
+      };
+    };
+
+    const editor = editorRef.current;
+    if (references.length !== 1 || !editor) {
+      return plainReferenceInput();
+    }
+
+    const [target] = references;
+    const imageShape = editor.getShape(target.shapeId);
+    const targetAssetIds = target.localAssetId ? [target.localAssetId] : undefined;
+    const maskFileName = fileNameWithImageExtension(target.name, "image/png");
+    if (maskDraft && targetAssetIds) {
+      return {
+        referenceInput: {
+          referenceImages: [{ dataUrl: maskDraft.targetImageDataUrl, fileName: maskFileName }],
+          referenceAssetIds: targetAssetIds,
+          maskDataUrl: maskDraft.maskDataUrl
+        },
+        usesMarkup: false
+      };
+    }
+
+    if (maskSource === "canvas" && imageShape?.type === "image") {
+      const strokes = collectCanvasMaskStrokes(editor, imageShape);
+      if (strokes.length > 0) {
+        // The original file gives sharper mask targets than a canvas preview.
+        const imageUrl = target.localAssetId ? assetInlineUrl(target.localAssetId) : target.sourceUrl;
+        const exported = await exportCanvasMask(editor, imageShape, strokes, imageUrl, target.name);
+        if (exported.coverage !== "empty") {
+          return {
+            referenceInput: {
+              referenceImages: [exported.referenceImage],
+              referenceAssetIds: targetAssetIds,
+              maskDataUrl: exported.maskDataUrl
+            },
+            usesMarkup: false
+          };
+        }
+      }
+    }
+
+    const markupDataUrl = markupDraft?.composedImageDataUrl;
+    if (markupDataUrl) {
+      const asset = await savePreparedReferenceAsset(markupDataUrl, annotatedReferenceFileName(target.name));
+      return {
+        referenceInput: { referenceImages: [{ dataUrl: markupDataUrl, fileName: annotatedReferenceFileName(target.name) }], referenceAssetIds: [asset.id] },
+        usesMarkup: true
+      };
+    }
+
+    if (markupSource === "canvas" && imageShape?.type === "image") {
+      const markupShapes = collectCanvasMarkupShapes(editor, imageShape);
+      if (markupShapes.length > 0) {
+        const imageUrl = target.localAssetId ? assetInlineUrl(target.localAssetId) : target.sourceUrl;
+        const composite = await exportCanvasMarkupComposite(editor, imageShape, markupShapes, imageUrl);
+        const fileName = annotatedReferenceFileName(target.name);
+        const asset = await savePreparedReferenceAsset(composite.dataUrl, fileName);
+        return {
+          referenceInput: { referenceImages: [{ dataUrl: composite.dataUrl, fileName }], referenceAssetIds: [asset.id] },
+          usesMarkup: true
+        };
+      }
+    }
+
+    return plainReferenceInput();
+  }
+
+  function promptSuffixForReferenceRequest(request: PreparedReferenceRequest): string {
+    if (request.referenceInput.maskDataUrl) {
+      return t("canvasMaskPromptSuffix");
+    }
+
+    return request.usesMarkup ? t("canvasMarkupPromptSuffix") : "";
+  }
+
   async function submitGeneration(): Promise<void> {
     const input: GenerationSubmitInput = {
       prompt: trimmedPrompt,
@@ -5361,32 +6660,195 @@ export function App() {
       },
       quality,
       outputFormat,
-      count
+      count,
+      transparentBackground
     };
 
     if (generationMode === "reference") {
-      await executeGeneration(input, "reference", async (signal) => {
-        if (referenceSelection.status !== "ready") {
-          return undefined;
-        }
+      if (effectiveReferenceSelection.status !== "ready" || isPreparingReferenceRef.current) {
+        return;
+      }
 
-        const referenceAssetIds = referenceAssetIdsForSelection(referenceSelection);
+      const references = effectiveReferenceSelection.references;
+      const controller = new AbortController();
+      isPreparingReferenceRef.current = true;
+      setIsPreparingReference(true);
+      let preparedRequest: PreparedReferenceRequest;
+      try {
+        preparedRequest = await prepareReferenceRequest(references, controller.signal);
+      } catch (error) {
+        setGenerationError(t("canvasEditPrepareFailed", { reason: error instanceof Error ? error.message : String(error) }));
+        return;
+      } finally {
+        isPreparingReferenceRef.current = false;
+        setIsPreparingReference(false);
+      }
 
-        return {
-          referenceImages: await Promise.all(referenceSelection.references.map((reference) => readReferenceImage(reference, signal, t))),
-          referenceAssetIds
-        };
-      }, referenceSelection.status === "ready"
-        ? referenceAssetIdsForSelection(referenceSelection)
-        : undefined, referenceSelection.status === "ready" ? referenceSelection.references : undefined);
+      // "Ignore once" applies to this request only; canvas strokes and marks are kept.
+      setIgnoreCanvasMaskOnce(false);
+      setIgnoreCanvasMarkupOnce(false);
+      const promptSuffix = promptSuffixForReferenceRequest(preparedRequest);
+      await executeGeneration(
+        promptSuffix ? { ...input, prompt: `${input.prompt.trim()}\n${promptSuffix}` } : input,
+        "reference",
+        async () => preparedRequest.referenceInput,
+        preparedRequest.referenceInput.referenceAssetIds,
+        references
+      );
       return;
     }
 
     await executeGeneration(input, "text");
   }
 
+  function selectGenerationMode(nextMode: GenerationMode): void {
+    setGenerationMode(nextMode);
+    if (nextMode === "text") {
+      exitCanvasEditSession();
+    }
+  }
+
+  function toggleCanvasMaskPainting(): void {
+    if (isCanvasMaskPainting) {
+      // Leaving the session restores the image selection and clears the lock.
+      exitCanvasEditSession();
+      return;
+    }
+
+    if (!canvasEditTarget || canvasEditTarget.isRotated) {
+      return;
+    }
+
+    setIsCanvasMarkupAnnotating(false);
+    setCanvasEditLock(canvasEditTarget);
+    setIsCanvasMaskPainting(true);
+    setGenerationError("");
+    setGenerationMessage("");
+    setGenerationWarning("");
+  }
+
+  function toggleCanvasMarkupAnnotating(): void {
+    if (isCanvasMarkupAnnotating) {
+      exitCanvasEditSession();
+      return;
+    }
+
+    if (!canvasEditTarget || canvasEditTarget.isRotated) {
+      return;
+    }
+
+    setIsCanvasMaskPainting(false);
+    setCanvasEditLock(canvasEditTarget);
+    setIsCanvasMarkupAnnotating(true);
+    setGenerationError("");
+    setGenerationMessage("");
+    setGenerationWarning("");
+  }
+
+  function openImageEditor(kind: ImageEditorKind): void {
+    const localAssetId = canvasEditTarget?.localAssetId;
+    if (!localAssetId) {
+      return;
+    }
+
+    exitCanvasEditSession();
+    setImageEditorTarget({ kind, localAssetId });
+  }
+
+  /** Image toolbar shortcut: turn the selected image into the reference image and open an editor. */
+  function openImageEditorFromToolbar(localAssetId: string, kind: ImageEditorKind): void {
+    const editor = editorRef.current;
+    const selectedShape = editor?.getOnlySelectedShape();
+    if (editor && selectedShape && selectedShape.type === "image") {
+      editor.select(selectedShape.id);
+    }
+
+    selectGenerationMode("reference");
+    exitCanvasEditSession();
+    setImageEditorTarget({ kind, localAssetId });
+  }
+
+  function removeReferenceAt(index: number): void {
+    const editor = editorRef.current;
+    if (!editor || effectiveReferenceSelection.status !== "ready") {
+      return;
+    }
+
+    const remainingReferences = effectiveReferenceSelection.references.filter((_, referenceIndex) => referenceIndex !== index);
+    if (remainingReferences.length === 0) {
+      editor.selectNone();
+      selectGenerationMode("text");
+      return;
+    }
+
+    editor.select(...remainingReferences.map((reference) => reference.shapeId));
+  }
+
+  function saveMaskDraft(localAssetId: string, result: MaskEditorSaveResult): void {
+    setMaskDrafts((drafts) => ({ ...drafts, [localAssetId]: result }));
+    void saveEditDraft("mask", localAssetId, result).then((saved) => {
+      if (!saved) {
+        setGenerationWarning(t("editDraftSaveFailed"));
+      }
+    }).catch(() => setGenerationWarning(t("editDraftSaveFailed")));
+  }
+
+  function removeMaskDraft(localAssetId: string): void {
+    setMaskDrafts((drafts) => {
+      const nextDrafts = { ...drafts };
+      delete nextDrafts[localAssetId];
+      return nextDrafts;
+    });
+    void removeStoredEditDraft("mask", localAssetId).catch(() => undefined);
+  }
+
+  function saveMarkupDraft(localAssetId: string, result: SketchBoardSaveResult): void {
+    setMarkupDrafts((drafts) => ({ ...drafts, [localAssetId]: result }));
+    void saveEditDraft("markup", localAssetId, result).then((saved) => {
+      if (!saved) {
+        setGenerationWarning(t("editDraftSaveFailed"));
+      }
+    }).catch(() => setGenerationWarning(t("editDraftSaveFailed")));
+  }
+
+  function removeMarkupDraft(localAssetId: string): void {
+    setMarkupDrafts((drafts) => {
+      const nextDrafts = { ...drafts };
+      delete nextDrafts[localAssetId];
+      return nextDrafts;
+    });
+    void removeStoredEditDraft("markup", localAssetId).catch(() => undefined);
+  }
+
+  function removeEditDraft(kind: "mask" | "markup"): void {
+    if (!canvasEditTargetAssetId) {
+      return;
+    }
+
+    if (kind === "mask") {
+      removeMaskDraft(canvasEditTargetAssetId);
+    } else {
+      removeMarkupDraft(canvasEditTargetAssetId);
+    }
+  }
+
+  function removeCanvasEditShapes(kind: "mask" | "markup"): void {
+    const editor = editorRef.current;
+    const shapeIds = kind === "mask" ? canvasEditShapeIds.maskStrokes : canvasEditShapeIds.markup;
+    if (!editor || shapeIds.length === 0) {
+      return;
+    }
+
+    editor.deleteShapes(shapeIds as TLShapeId[]);
+    const targetShapeId = canvasEditTarget?.shapeId;
+    if (targetShapeId && editor.getCurrentPageShapes().some((shape) => shape.id === targetShapeId)) {
+      editor.select(targetShapeId);
+    }
+  }
+
   function cancelReferenceSelection(): void {
     editorRef.current?.selectNone();
+    exitCanvasEditSession();
     setReferenceSelection(missingReferenceSelection(t));
     setGenerationError("");
     setGenerationMessage("");
@@ -5449,6 +6911,9 @@ export function App() {
     const nextPresetId = coerceStylePresetId(record.presetId);
     const nextSizePresetId = sizePresetIdForSize(record.size.width, record.size.height);
     const nextCount = coerceGenerationCount(record.count);
+    const nextTransparentBackground = record.transparentBackground === true;
+    const nextOutputFormat: OutputFormat =
+      nextTransparentBackground && record.outputFormat === "jpeg" ? "png" : record.outputFormat;
 
     setPrompt(record.prompt);
     setStylePreset(nextPresetId);
@@ -5457,13 +6922,15 @@ export function App() {
     setHeight(record.size.height);
     syncSizeSelection(record.size.width, record.size.height);
     setQuality(record.quality);
-    setOutputFormat(record.outputFormat);
+    setOutputFormat(nextOutputFormat);
+    setTransparentBackground(nextTransparentBackground);
     setCount(nextCount);
 
     const referenceAssetIds = referenceAssetIdsForRecord(record);
     const nextGenerationMode: GenerationMode = referenceAssetIds.length > 0 ? "reference" : "text";
-    setGenerationMode(nextGenerationMode);
+    selectGenerationMode(nextGenerationMode);
 
+    let maskDropped = false;
     await executeGeneration(
       {
         prompt: record.prompt,
@@ -5471,18 +6938,48 @@ export function App() {
         sizePresetId: nextSizePresetId,
         size: record.size,
         quality: record.quality,
-        outputFormat: record.outputFormat,
-        count: nextCount
+        outputFormat: nextOutputFormat,
+        count: nextCount,
+        transparentBackground: nextTransparentBackground
       },
       nextGenerationMode,
       referenceAssetIds.length > 0
-        ? async (signal) => ({
-            referenceImages: await Promise.all(referenceAssetIds.map((referenceAssetId) => readStoredReferenceImage(referenceAssetId, signal, t))),
-            referenceAssetIds
-          })
+        ? async (signal) => {
+            const loadedReferences = await Promise.all(
+              referenceAssetIds.map((referenceAssetId) => readStoredReferenceImage(referenceAssetId, signal, t))
+            );
+            let referenceImages = loadedReferences;
+            let maskDataUrl: string | undefined;
+            if (record.maskUsed) {
+              try {
+                maskDataUrl = await readGenerationMaskDataUrl(record.id, signal);
+                const [firstReference, ...otherReferences] = referenceImages;
+                if (firstReference) {
+                  referenceImages = [await fitReferenceImageToMask(firstReference, maskDataUrl), ...otherReferences];
+                }
+              } catch (error) {
+                if (signal.aborted) {
+                  throw error;
+                }
+                // The mask is missing or unreadable; fall back to a plain edit and warn once.
+                maskDataUrl = undefined;
+                maskDropped = true;
+              }
+            }
+
+            return {
+              referenceImages,
+              referenceAssetIds,
+              ...(maskDataUrl ? { maskDataUrl } : {})
+            };
+          }
         : undefined,
       referenceAssetIds.length > 0 ? referenceAssetIds : undefined
     );
+
+    if (maskDropped) {
+      setGenerationWarning(t("canvasRerunMaskDropped"));
+    }
   }
 
   function downloadHistoryRecord(record: GenerationRecord): void {
@@ -5508,9 +7005,11 @@ export function App() {
     setHeight(item.size.height);
     syncSizeSelection(item.size.width, item.size.height);
     setQuality(item.quality);
-    setOutputFormat(item.outputFormat);
+    // Reuse the settings this image was generated with, including a transparent background.
+    setTransparentBackground(item.transparentBackground === true);
+    setOutputFormat(item.transparentBackground === true && item.outputFormat === "jpeg" ? "png" : item.outputFormat);
     setCount(1);
-    setGenerationMode("text");
+    selectGenerationMode("text");
     setGenerationError("");
     setGenerationWarning("");
     setGenerationMessage(t("generationGalleryReused"));
@@ -5540,35 +7039,9 @@ export function App() {
     );
   }
 
-  async function deleteGalleryRecordsForCanvasAssetIds(assetIds: string[]): Promise<void> {
-    if (assetIds.length === 0) {
-      return;
-    }
-
-    try {
-      const response = await fetch("/api/gallery/assets", {
-        method: "DELETE",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({ assetIds })
-      });
-
-      if (!response.ok) {
-        return;
-      }
-
-      const body = (await response.json()) as unknown;
-      if (!isRecord(body) || !Array.isArray(body.deletedOutputIds)) {
-        return;
-      }
-
-      body.deletedOutputIds
-        .filter((outputId): outputId is string => typeof outputId === "string")
-        .forEach(removeGalleryOutputFromHistory);
-    } catch {
-      // Canvas deletion should not be blocked if Gallery cleanup cannot be reached.
-    }
+  function isGalleryAssetInUse(assetId: string): boolean {
+    const editor = editorRef.current;
+    return editor ? getCanvasImageAssetIds(editor).has(assetId) : false;
   }
 
   async function copyHistoryPrompt(record: GenerationRecord): Promise<void> {
@@ -5625,6 +7098,17 @@ export function App() {
       upsertGenerationHistoryRecord(body.record);
       setGenerationMessage(t("generationUnknownCancel"));
     } catch (error) {
+      // The record may not exist yet while reference images are still being saved. Abort the
+      // local request anyway so the page stops waiting for a task the user cancelled.
+      task.controller.abort();
+      const editor = editorRef.current;
+      if (editor) {
+        markGenerationPlaceholdersFailed(editor, task.placeholderSet, t("generationUnknownCancel"));
+        void saveProjectSnapshot(editor);
+      }
+
+      activeGenerationsRef.current.delete(requestId);
+      setActiveGenerationCount(activeGenerationsRef.current.size);
       setGenerationError(error instanceof Error ? error.message : t("generationErrorDefault"));
     }
   }
@@ -5637,47 +7121,124 @@ export function App() {
 
     const conversationId = createAgentConversationId();
     currentAgentConversationIdRef.current = conversationId;
+    writeStoredAgentConversationId(conversationId);
     setCurrentAgentConversationId(conversationId);
     return conversationId;
+  }
+
+  function hasActiveAgentConversationConflict(): boolean {
+    return Boolean(
+      agentConversationConflictRef.current &&
+        agentConversationConflictIdRef.current === currentAgentConversationIdRef.current
+    );
   }
 
   async function saveAgentConversationNow(
     conversationId: string,
     messages: AgentChatMessage[],
-    trace = agentTraceEntriesRef.current
+    trace = agentTraceEntriesRef.current,
+    options: { keepalive?: boolean; force?: boolean } = {}
   ): Promise<void> {
     if (messages.length === 0) {
       return;
     }
 
+    const isKeepalive = options.keepalive === true;
+    const isForce = options.force === true;
+    if (
+      agentConversationConflictRef.current &&
+      agentConversationConflictIdRef.current === conversationId &&
+      !isForce
+    ) {
+      return;
+    }
+
     const requestId = agentHistorySaveRequestRef.current + 1;
     agentHistorySaveRequestRef.current = requestId;
+    const payloadStartedAt = Date.now();
+    const expectedRevision = isForce ? undefined : agentConversationRevisionRef.current ?? undefined;
 
-    try {
-      const response = await fetch(`/api/agent-conversations/${encodeURIComponent(conversationId)}`, {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          title: agentConversationTitle(messages),
-          messages: conversationMessagesFromAgentChat(messages),
-          trace
-        })
-      });
-
-      if (!response.ok) {
-        throw new Error(`Agent conversation save failed with ${response.status}`);
+    const send = async (): Promise<void> => {
+      if (
+        agentConversationConflictRef.current &&
+        agentConversationConflictIdRef.current === conversationId &&
+        !isForce
+      ) {
+        return;
       }
 
-      if (isAgentHistoryOpen && agentHistorySaveRequestRef.current === requestId) {
-        void loadAgentHistorySummaries();
+      try {
+        const response = await fetch(`/api/agent-conversations/${encodeURIComponent(conversationId)}`, {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            title: agentConversationTitle(messages),
+            messages: conversationMessagesFromAgentChat(messages),
+            trace,
+            ...(expectedRevision !== undefined ? { expectedRevision } : {})
+          }),
+          keepalive: isKeepalive,
+          ...(isKeepalive ? {} : { signal: AbortSignal.timeout(20_000) })
+        });
+
+        if (response.status === 409) {
+          const conflictBody = (await response.json().catch(() => undefined)) as
+            | { error?: { code?: string } }
+            | undefined;
+          if (conflictBody?.error?.code === "agent_conversation_conflict") {
+            agentConversationConflictRef.current = true;
+            agentConversationConflictIdRef.current = conversationId;
+            if (currentAgentConversationIdRef.current === conversationId) {
+              setHasAgentConversationConflict(true);
+            }
+            if (!isKeepalive && isAgentHistoryOpenRef.current && agentHistorySaveRequestRef.current === requestId) {
+              setAgentHistoryError(t("agentConversationConflictCopy"));
+            }
+            return;
+          }
+        }
+
+        if (!response.ok) {
+          throw new Error(`Agent conversation save failed with ${response.status}`);
+        }
+
+        const savedBody = (await response.json().catch(() => undefined)) as
+          | { conversation?: AgentConversation }
+          | undefined;
+        const savedConversation = savedBody?.conversation;
+        if (savedConversation && typeof savedConversation.revision === "number") {
+          agentConversationRevisionRef.current = savedConversation.revision;
+        }
+        if (!agentConversationConflictIdRef.current || agentConversationConflictIdRef.current === conversationId) {
+          agentConversationConflictRef.current = false;
+          agentConversationConflictIdRef.current = null;
+          setHasAgentConversationConflict(false);
+        }
+        clearAgentConversationRecovery(conversationId, payloadStartedAt);
+        if (!isKeepalive && isAgentHistoryOpenRef.current && agentHistorySaveRequestRef.current === requestId) {
+          if (savedConversation) {
+            updateAgentHistorySummaryFromSave(savedConversation);
+          }
+        }
+      } catch {
+        if (!isKeepalive && isAgentHistoryOpenRef.current && agentHistorySaveRequestRef.current === requestId) {
+          setAgentHistoryError(t("agentHistorySaveFailed"));
+        }
       }
-    } catch {
-      if (isAgentHistoryOpen && agentHistorySaveRequestRef.current === requestId) {
-        setAgentHistoryError(t("agentHistorySaveFailed"));
-      }
+    };
+
+    if (isKeepalive) {
+      // The page is going away, so the request has to leave immediately instead of waiting in the queue.
+      await send();
+      return;
     }
+
+    // Saves for the same conversation are sent one after another so an older payload never lands last.
+    const queuedSave = agentConversationSaveChainRef.current.then(send);
+    agentConversationSaveChainRef.current = queuedSave;
+    await queuedSave;
   }
 
   function reusePromptPoolItem(item: PromptPoolItem): string | null {
@@ -5725,6 +7286,9 @@ export function App() {
     setOutputFormat("png");
     setCount(1);
     setGenerationMode("text");
+    setIsCanvasMaskPainting(false);
+    setIsCanvasMarkupAnnotating(false);
+    setCanvasEditLock(null);
     setPanelTab("manual");
     setGenerationError("");
     setGenerationWarning("");
@@ -5765,18 +7329,74 @@ export function App() {
     }
   }
 
-  async function loadAgentHistorySummaries(signal?: AbortSignal): Promise<void> {
-    setIsAgentHistoryLoading(true);
+  function updateAgentHistorySummaryFromSave(conversation: AgentConversation): void {
+    setAgentHistorySummaries((current) => {
+      if (!current.some((summary) => summary.id === conversation.id)) {
+        return current;
+      }
+
+      const updated = {
+        id: conversation.id,
+        title: conversation.title,
+        messageCount: conversation.messages.length,
+        lastMessagePreview: agentConversationPreview(conversation.messages),
+        createdAt: conversation.createdAt,
+        updatedAt: conversation.updatedAt,
+        revision: conversation.revision
+      };
+      return [updated, ...current.filter((summary) => summary.id !== conversation.id)];
+    });
+    setSelectedAgentConversation((current) => (current?.id === conversation.id ? conversation : current));
+  }
+
+  async function loadAgentHistorySummaries(options: { append?: boolean } = {}): Promise<void> {
+    const append = options.append === true;
+    if (append && (!agentHistoryHasMore || agentHistoryNextCursor === null)) {
+      return;
+    }
+
+    agentHistoryListAbortRef.current?.abort();
+    const controller = new AbortController();
+    agentHistoryListAbortRef.current = controller;
+    const isCurrentRequest = (): boolean => agentHistoryListAbortRef.current === controller && !controller.signal.aborted;
+    if (append) {
+      setIsAgentHistoryLoadingMore(true);
+    } else {
+      setIsAgentHistoryLoading(true);
+    }
     setAgentHistoryError("");
 
     try {
-      const response = await fetch("/api/agent-conversations", { signal });
+      const params = new URLSearchParams({ limit: "20" });
+      if (append && agentHistoryNextCursor) {
+        params.set("cursor", agentHistoryNextCursor);
+      }
+
+      const response = await fetch(`/api/agent-conversations?${params.toString()}`, { signal: controller.signal });
       if (!response.ok) {
         throw new Error(`Agent history load failed with ${response.status}`);
       }
 
       const body = (await response.json()) as AgentConversationListResponse;
+      if (!isCurrentRequest()) {
+        return;
+      }
+
       const conversations = Array.isArray(body.conversations) ? body.conversations : [];
+      const nextCursor = typeof body.nextCursor === "string" ? body.nextCursor : null;
+      const hasMore = body.hasMore === true;
+      setAgentHistoryNextCursor(nextCursor);
+      setAgentHistoryHasMore(hasMore);
+
+      if (append) {
+        setAgentHistorySummaries((current) => {
+          const existingIds = new Set(current.map((conversation) => conversation.id));
+          const incoming = conversations.filter((conversation) => !existingIds.has(conversation.id));
+          return [...current, ...incoming];
+        });
+        return;
+      }
+
       setAgentHistorySummaries(conversations);
       if (conversations.length === 0) {
         setSelectedAgentHistoryId(null);
@@ -5784,42 +7404,57 @@ export function App() {
         return;
       }
 
-      const selectedId = selectedAgentHistoryId && conversations.some((conversation) => conversation.id === selectedAgentHistoryId)
-        ? selectedAgentHistoryId
+      const currentSelectedId = selectedAgentHistoryIdRef.current;
+      const selectedId = currentSelectedId && conversations.some((conversation) => conversation.id === currentSelectedId)
+        ? currentSelectedId
         : conversations[0]?.id;
       if (selectedId) {
         setSelectedAgentHistoryId(selectedId);
-        await loadAgentConversationDetail(selectedId, signal);
+        await loadAgentConversationDetail(selectedId);
       }
     } catch {
-      if (!signal?.aborted) {
-        setAgentHistoryError(t("agentHistoryLoadFailed"));
+      if (isCurrentRequest()) {
+        setAgentHistoryError(t(append ? "agentHistoryLoadMoreFailed" : "agentHistoryLoadFailed"));
       }
     } finally {
-      if (!signal?.aborted) {
+      // A newer request owns the loading flag and will clear it itself.
+      if (agentHistoryListAbortRef.current === controller) {
+        agentHistoryListAbortRef.current = null;
         setIsAgentHistoryLoading(false);
+        setIsAgentHistoryLoadingMore(false);
       }
     }
   }
 
-  async function loadAgentConversationDetail(conversationId: string, signal?: AbortSignal): Promise<void> {
+  async function loadAgentConversationDetail(conversationId: string): Promise<void> {
+    // Abort the previous detail request so a slow earlier response can never overwrite a newer selection.
+    agentHistoryDetailAbortRef.current?.abort();
+    const controller = new AbortController();
+    agentHistoryDetailAbortRef.current = controller;
+    const isCurrentRequest = (): boolean => agentHistoryDetailAbortRef.current === controller && !controller.signal.aborted;
     setIsAgentHistoryDetailLoading(true);
     setAgentHistoryError("");
 
     try {
-      const response = await fetch(`/api/agent-conversations/${encodeURIComponent(conversationId)}`, { signal });
+      const response = await fetch(`/api/agent-conversations/${encodeURIComponent(conversationId)}`, { signal: controller.signal });
       if (!response.ok) {
         throw new Error(`Agent conversation load failed with ${response.status}`);
       }
 
-      setSelectedAgentConversation((await response.json()) as AgentConversation);
+      const conversation = (await response.json()) as AgentConversation;
+      if (!isCurrentRequest()) {
+        return;
+      }
+
+      setSelectedAgentConversation(conversation);
     } catch {
-      if (!signal?.aborted) {
+      if (isCurrentRequest()) {
         setSelectedAgentConversation(null);
         setAgentHistoryError(t("agentHistoryDetailLoadFailed"));
       }
     } finally {
-      if (!signal?.aborted) {
+      if (agentHistoryDetailAbortRef.current === controller) {
+        agentHistoryDetailAbortRef.current = null;
         setIsAgentHistoryDetailLoading(false);
       }
     }
@@ -5842,12 +7477,24 @@ export function App() {
     void loadAgentConversationDetail(conversationId);
   }
 
+  function clearPersistedAgentRun(): void {
+    writeStoredAgentRunSession(null);
+    writeRecoverableAgentRun(null);
+  }
+
   function resetAgentRuntimeForConversation(): void {
     const socket = agentSocketRef.current;
     stopAgentSocketHeartbeat(socket ?? undefined);
     resetAgentSocketReconnectState();
     activeAgentRunIdRef.current = null;
+    resumeAgentRunIdRef.current = null;
     agentConnectionIdRef.current = null;
+    clearPersistedAgentRun();
+    agentConversationRevisionRef.current = null;
+    agentConversationConflictRef.current = false;
+    agentConversationConflictIdRef.current = null;
+    setHasAgentConversationConflict(false);
+    resumeAgentRunIdRef.current = null;
     agentSocketRef.current = null;
     agentSocketOpenPromiseRef.current = null;
 
@@ -5856,6 +7503,8 @@ export function App() {
     }
 
     pendingAgentSelectedReferencesRef.current.clear();
+    pendingAgentAssetPreviewsRef.current = [];
+    agentRestorePendingRef.current = false;
     agentPlanSelectedReferencesRef.current.clear();
     agentPlanCreatedRunIdsRef.current.clear();
     agentUserInputRunIdsRef.current.clear();
@@ -5877,13 +7526,110 @@ export function App() {
     if (isAgentRunning) {
       return;
     }
+    if (hasActiveAgentConversationConflict()) {
+      setAgentHistoryError(t("agentConversationConflictCopy"));
+      return;
+    }
 
+    if (currentAgentConversationId && agentMessages.length > 0) {
+      void saveAgentConversationNow(currentAgentConversationId, agentMessages);
+    }
     resetAgentRuntimeForConversation();
     currentAgentConversationIdRef.current = conversation.id;
+    agentConversationRevisionRef.current = conversation.revision;
+    writeStoredAgentConversationId(conversation.id);
     setCurrentAgentConversationId(conversation.id);
-    setAgentMessages(agentChatMessagesFromConversation(conversation.messages));
+    setAgentMessages(
+      agentChatMessagesFromConversation(conversation.messages, {
+        terminalizeRunningPlans: true,
+        terminalMessage: t("agentRestoredRunExpired")
+      })
+    );
     setAgentTraceEntries(conversation.trace ?? []);
     setIsAgentHistoryOpen(false);
+  }
+
+  async function loadLatestAgentConversationAfterConflict(): Promise<void> {
+    const conversationId = currentAgentConversationIdRef.current;
+    if (!conversationId) {
+      agentConversationConflictRef.current = false;
+      agentConversationConflictIdRef.current = null;
+      setHasAgentConversationConflict(false);
+      return;
+    }
+
+    try {
+      const response = await fetch(`/api/agent-conversations/${encodeURIComponent(conversationId)}`, {
+        signal: AbortSignal.timeout(10_000)
+      });
+      if (!response.ok) {
+        throw new Error(`Agent conversation load failed with ${response.status}`);
+      }
+
+      const conversation = (await response.json()) as AgentConversation;
+      if (currentAgentConversationIdRef.current !== conversationId) {
+        return;
+      }
+
+      agentConversationRevisionRef.current = conversation.revision;
+      agentConversationConflictRef.current = false;
+      agentConversationConflictIdRef.current = null;
+      setHasAgentConversationConflict(false);
+      setAgentHistoryError("");
+      setAgentMessages(
+        agentChatMessagesFromConversation(conversation.messages, {
+          terminalizeRunningPlans: !activeAgentRunIdRef.current,
+          terminalMessage: t("agentRestoredRunExpired")
+        })
+      );
+      setAgentTraceEntries(conversation.trace ?? []);
+      clearAgentConversationRecovery(conversationId);
+    } catch {
+      setAgentHistoryError(t("agentConversationConflictLoadFailed"));
+    }
+  }
+
+  function overwriteLatestAgentConversationAfterConflict(): void {
+    const conversationId = currentAgentConversationIdRef.current;
+    if (!conversationId || agentMessagesRef.current.length === 0) {
+      agentConversationConflictRef.current = false;
+      agentConversationConflictIdRef.current = null;
+      setHasAgentConversationConflict(false);
+      return;
+    }
+
+    agentConversationConflictRef.current = false;
+    agentConversationConflictIdRef.current = null;
+    setHasAgentConversationConflict(false);
+    setAgentHistoryError("");
+    void saveAgentConversationNow(conversationId, agentMessagesRef.current, agentTraceEntriesRef.current, {
+      force: true
+    });
+  }
+
+  function markRunningAgentPlansTerminal(status: "failed" | "cancelled", error?: string): void {
+    setAgentMessages((messages) =>
+      messages.map((message) => {
+        const plan = message.plan;
+        if (message.role !== "plan" || !isGenerationPlan(plan) || plan.status !== "running") {
+          return message;
+        }
+
+        return {
+          ...message,
+          plan: {
+            ...plan,
+            status,
+            updatedAt: new Date().toISOString(),
+            jobs: plan.jobs.map((job) =>
+              job.status === "running" || job.status === "queued"
+                ? { ...job, status, error: error ?? job.error }
+                : job
+            )
+          }
+        };
+      })
+    );
   }
 
   function addAgentMessage(message: Omit<AgentChatMessage, "id" | "timestamp">): void {
@@ -6199,7 +7945,10 @@ export function App() {
 
     const targetSize = job.size ?? plan.defaults.size;
     const layout = agentPlanOutputLayout(plan);
-    const placements = Array.from({ length: job.count }, (_, index) => agentOutputPlacementForSize(editor, targetSize, placementIndex + index, layout));
+    const placements = Array.from({ length: job.count }, (_, index) => ({
+      ...agentOutputPlacementForSize(editor, targetSize, placementIndex + index, layout),
+      outputIndex: index
+    }));
     const placeholderSet = createGenerationPlaceholdersFromPlacements(editor, placements, `agent-${agentPlaceholderRequestRef.current}`, {
       selectPlaceholders: false
     });
@@ -6413,7 +8162,29 @@ export function App() {
     return imageShape.id;
   }
 
+  function flushPendingAgentAssetPreviews(): void {
+    if (!editorRef.current) {
+      return;
+    }
+    const pending = pendingAgentAssetPreviewsRef.current;
+    pendingAgentAssetPreviewsRef.current = [];
+    for (const preview of pending) {
+      addAgentAssetPreview(preview);
+    }
+  }
+
   function addAgentAssetPreview(event: Extract<AgentServerEvent, { type: "asset_preview" }>): void {
+    if (!editorRef.current || agentRestorePendingRef.current) {
+      const pending = pendingAgentAssetPreviewsRef.current;
+      if (!pending.some((item) => item.outputId === event.outputId && item.assetId === event.assetId)) {
+        pending.push(event);
+        if (pending.length > 100) {
+          pending.shift();
+        }
+      }
+      return;
+    }
+
     const shapeId = addAgentOutputAssetToCanvas(event);
     const preview: AgentChatAssetPreview = {
       id: `agent-preview-${event.jobId}-${event.assetId}-${crypto.randomUUID()}`,
@@ -6640,8 +8411,11 @@ export function App() {
         deleteAgentJobLoadingPlaceholdersForRun(event.runId);
         if (event.runId && activeAgentRunIdRef.current === event.runId) {
           activeAgentRunIdRef.current = null;
+          clearPersistedAgentRun();
+          resumeAgentRunIdRef.current = null;
           setAgentRunStatus("idle");
           resetAgentSocketReconnectState();
+          markRunningAgentPlansTerminal("failed", event.message);
         }
         return;
       case "run_cancelled":
@@ -6652,9 +8426,12 @@ export function App() {
           pendingAgentSelectedReferencesRef.current.delete(event.runId);
         }
         activeAgentRunIdRef.current = null;
+        clearPersistedAgentRun();
+          resumeAgentRunIdRef.current = null;
         setAgentRunStatus("idle");
         resetAgentSocketReconnectState();
         deleteAgentJobLoadingPlaceholdersForRun(event.runId);
+        markRunningAgentPlansTerminal("cancelled", t("agentRunCancelled"));
         addAgentMessage({
           role: "system",
           content: event.alreadyCancelled ? t("agentRunAlreadyCancelled") : t("agentRunCancelled"),
@@ -6670,10 +8447,18 @@ export function App() {
         }
         if (!event.runId || activeAgentRunIdRef.current === event.runId) {
           activeAgentRunIdRef.current = null;
+          clearPersistedAgentRun();
+          resumeAgentRunIdRef.current = null;
           setAgentRunStatus("idle");
           resetAgentSocketReconnectState();
         }
         if (event.status === "cancelled") {
+          deleteAgentJobLoadingPlaceholdersForRun(event.runId);
+          markRunningAgentPlansTerminal("cancelled");
+        } else if (event.status === "failed") {
+          markRunningAgentPlansTerminal("failed");
+        } else if (event.status === "partial") {
+          // Successful outputs stay on the canvas; only unfinished loading placeholders are removed.
           deleteAgentJobLoadingPlaceholdersForRun(event.runId);
         }
         {
@@ -6685,20 +8470,34 @@ export function App() {
             return;
           }
         addAgentMessage({
-          role: event.status === "succeeded" ? "system" : "error",
+          role: event.status === "failed" ? "error" : "system",
           content: t("agentRunDone", { status: event.status }),
           runId: eventRunId
         });
         }
         return;
-      case "connected":
+      case "connected": {
         agentConnectionIdRef.current = event.connectionId;
+        if (event.conversationId && !currentAgentConversationIdRef.current) {
+          currentAgentConversationIdRef.current = event.conversationId;
+          writeStoredAgentConversationId(event.conversationId);
+          setCurrentAgentConversationId(event.conversationId);
+        }
+        const activeRunId = activeAgentRunIdRef.current;
+        if (activeRunId) {
+          writeStoredAgentRunSession({ runId: activeRunId, connectionId: event.connectionId });
+          // This tab has reclaimed the run; another new tab must not steal it.
+          writeRecoverableAgentRun(null);
+        }
         return;
+      }
       case "pong":
       default:
         return;
     }
   }
+
+  handleAgentServerEventRef.current = handleAgentServerEvent;
 
   function clearAgentSocketReconnectTimer(): void {
     window.clearTimeout(agentSocketReconnectTimerRef.current);
@@ -6717,10 +8516,13 @@ export function App() {
     }
 
     activeAgentRunIdRef.current = null;
+    clearPersistedAgentRun();
+          resumeAgentRunIdRef.current = null;
     setAgentRunStatus("idle");
     stopAgentSocketHeartbeat();
     resetAgentSocketReconnectState();
     deleteAgentJobLoadingPlaceholdersForRun(runId);
+    markRunningAgentPlansTerminal("failed", t("agentSocketClosed"));
     addAgentMessage({
       role: "error",
       content: t("agentSocketClosed"),
@@ -6744,6 +8546,7 @@ export function App() {
     }
 
     setAgentRunStatus("connecting");
+    resumeAgentRunIdRef.current = runId;
     const delayMs = Math.min(agentSocketReconnectDelayRef.current, remainingMs);
     agentSocketReconnectTimerRef.current = window.setTimeout(() => {
       agentSocketReconnectTimerRef.current = undefined;
@@ -6779,7 +8582,7 @@ export function App() {
 
     setAgentRunStatus("connecting");
     const socket = new WebSocket(
-      agentWebSocketUrl(agentConnectionIdRef.current, activeAgentRunIdRef.current, currentAgentConversationIdRef.current)
+      agentWebSocketUrl(agentConnectionIdRef.current, resumeAgentRunIdRef.current, currentAgentConversationIdRef.current)
     );
     agentSocketRef.current = socket;
 
@@ -6797,26 +8600,26 @@ export function App() {
         if (!event) {
           addAgentMessage({
             role: "error",
-            content: t("agentInvalidEvent")
+            content: tRef.current("agentInvalidEvent")
           });
           return;
         }
 
         recordAgentServerEventTrace(event);
-        handleAgentServerEvent(event);
+        handleAgentServerEventRef.current(event);
       };
       socket.onerror = () => {
         if (!settled) {
           settled = true;
-          reject(new Error(t("agentSocketFailed")));
+          reject(new Error(tRef.current("agentSocketFailed")));
         } else if (!activeAgentRunIdRef.current) {
           addAgentMessage({
             role: "error",
-            content: t("agentSocketFailed")
+            content: tRef.current("agentSocketFailed")
           });
         }
       };
-      socket.onclose = () => {
+      socket.onclose = (event) => {
         const isCurrentSocket = agentSocketRef.current === socket;
         if (isCurrentSocket) {
           agentSocketRef.current = null;
@@ -6828,7 +8631,26 @@ export function App() {
         }
         if (!settled) {
           settled = true;
-          reject(new Error(t("agentSocketFailed")));
+          reject(new Error(tRef.current("agentSocketFailed")));
+          return;
+        }
+        if (event.code === 1012) {
+          const activeRunId = activeAgentRunIdRef.current;
+          activeAgentRunIdRef.current = null;
+          agentConnectionIdRef.current = null;
+          clearPersistedAgentRun();
+          resumeAgentRunIdRef.current = null;
+          setAgentRunStatus("idle");
+          resetAgentSocketReconnectState();
+          if (activeRunId) {
+            deleteAgentJobLoadingPlaceholdersForRun(activeRunId);
+            markRunningAgentPlansTerminal("failed", tRef.current("agentSessionReplaced"));
+          }
+          addAgentMessage({
+            role: "error",
+            content: tRef.current("agentSessionReplaced"),
+            runId: activeRunId ?? undefined
+          });
           return;
         }
         const activeRunId = activeAgentRunIdRef.current;
@@ -6877,6 +8699,10 @@ export function App() {
     if (isAgentRunning) {
       return;
     }
+    if (hasActiveAgentConversationConflict()) {
+      setAgentHistoryError(t("agentConversationConflictCopy"));
+      return;
+    }
 
     if (currentAgentConversationId && agentMessages.length > 0) {
       void saveAgentConversationNow(currentAgentConversationId, agentMessages);
@@ -6885,6 +8711,7 @@ export function App() {
     resetAgentRuntimeForConversation();
     const nextConversationId = createAgentConversationId();
     currentAgentConversationIdRef.current = nextConversationId;
+    writeStoredAgentConversationId(nextConversationId);
     setCurrentAgentConversationId(nextConversationId);
     setAgentMessages([]);
   }
@@ -6941,6 +8768,11 @@ export function App() {
     agentRequestRef.current += 1;
     ensureCurrentAgentConversationId();
     activeAgentRunIdRef.current = runId;
+    resumeAgentRunIdRef.current = null;
+    writeRecoverableAgentRun(null);
+    writeStoredAgentRunSession({ runId, connectionId: agentConnectionIdRef.current ?? undefined });
+    // Claim the run before the first await so the composer switches to cancel while references and the socket are prepared.
+    setAgentRunStatus("connecting");
     setAgentInput("");
     setIsAgentSettingsOpen(false);
     addAgentMessage({
@@ -6958,13 +8790,27 @@ export function App() {
         });
       }
 
+      // The run can be cancelled or replaced while references are read or the socket connects.
+      if (activeAgentRunIdRef.current !== runId) {
+        return;
+      }
+
       pendingAgentSelectedReferencesRef.current.set(runId, selectedReferences);
       const socket = await ensureAgentSocket();
+      if (activeAgentRunIdRef.current !== runId) {
+        return;
+      }
+
+      if (socket.readyState !== WebSocket.OPEN) {
+        throw new Error(t("agentSocketFailed"));
+      }
+
       const message = {
         type: "user_message",
         requestId,
         runId,
         text: trimmedAgentInput,
+        imageTextMode: agentImageTextMode,
         defaults: agentDefaults,
         plannerOptions: supportsAgentThinkingControls ? agentPlannerOptions : undefined,
         selectedReferences,
@@ -6974,8 +8820,15 @@ export function App() {
       socket.send(JSON.stringify(message));
       setAgentRunStatus("running");
     } catch (error) {
+      // A cancelled or superseded run no longer owns the run state, so the newer state stays untouched.
+      if (activeAgentRunIdRef.current !== runId) {
+        return;
+      }
+
       pendingAgentSelectedReferencesRef.current.delete(runId);
       activeAgentRunIdRef.current = null;
+      clearPersistedAgentRun();
+          resumeAgentRunIdRef.current = null;
       setAgentRunStatus("idle");
       stopAgentSocketHeartbeat();
       resetAgentSocketReconnectState();
@@ -6986,35 +8839,80 @@ export function App() {
     }
   }
 
-  function cancelAgentRun(): void {
+  function clearLocallyCancelledAgentRun(runId: string): void {
+    activeAgentRunIdRef.current = null;
+    clearPersistedAgentRun();
+          resumeAgentRunIdRef.current = null;
+    setAgentRunStatus("idle");
+    stopAgentSocketHeartbeat();
+    resetAgentSocketReconnectState();
+    deleteAgentJobLoadingPlaceholdersForRun(runId);
+    markRunningAgentPlansTerminal("cancelled", t("agentRunCancelled"));
+    addAgentMessage({
+      role: "system",
+      content: t("agentRunCancelled"),
+      runId
+    });
+  }
+
+  async function cancelAgentRun(): Promise<void> {
     const runId = activeAgentRunIdRef.current;
-    const socket = agentSocketRef.current;
-    if (!runId || !socket || socket.readyState !== WebSocket.OPEN) {
-      activeAgentRunIdRef.current = null;
-      setAgentRunStatus("idle");
-      stopAgentSocketHeartbeat();
-      resetAgentSocketReconnectState();
-      addAgentMessage({
-        role: "system",
-        content: t("agentRunCancelled")
-      });
+    if (!runId) {
       return;
     }
 
-    const message = {
-      type: "cancel_run",
-      requestId: `agent-cancel-${crypto.randomUUID()}`,
-      runId
-    };
-    recordAgentClientMessageTrace(message);
-    socket.send(JSON.stringify(message));
+    const socket = agentSocketRef.current;
+    if (socket?.readyState === WebSocket.OPEN) {
+      const message = {
+        type: "cancel_run",
+        requestId: `agent-cancel-${crypto.randomUUID()}`,
+        runId
+      };
+      recordAgentClientMessageTrace(message);
+      socket.send(JSON.stringify(message));
+      return;
+    }
+
+    // The socket may be connecting after a network drop. Use HTTP so the server-side run is
+    // actually cancelled instead of only clearing this tab's UI.
+    try {
+      const response = await fetch("/api/agent/cancel", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ runId }),
+        signal: AbortSignal.timeout(15_000)
+      });
+      if (!response.ok) {
+        throw new Error(t("agentCancelFailed"));
+      }
+      if (activeAgentRunIdRef.current === runId) {
+        clearLocallyCancelledAgentRun(runId);
+      }
+    } catch (error) {
+      addAgentMessage({
+        role: "error",
+        content: error instanceof Error ? error.message : t("agentCancelFailed"),
+        runId
+      });
+    }
   }
 
   async function sendAgentPlanAction(plan: GenerationPlan, action: AgentPlanAction): Promise<void> {
     if (action === "cancel") {
+      const runId = activeAgentRunIdRef.current || undefined;
       try {
-        const runId = activeAgentRunIdRef.current || undefined;
         const socket = agentSocketRef.current?.readyState === WebSocket.OPEN ? agentSocketRef.current : await ensureAgentSocket();
+        // Another run may have started or finished while the socket was connecting.
+        if ((activeAgentRunIdRef.current || undefined) !== runId) {
+          return;
+        }
+
+        if (socket.readyState !== WebSocket.OPEN) {
+          throw new Error(t("agentSocketFailed"));
+        }
+
         const message = {
           type: "cancel_run",
           requestId: `agent-plan-cancel-${crypto.randomUUID()}`,
@@ -7023,6 +8921,12 @@ export function App() {
         recordAgentClientMessageTrace(message, "cancel_plan_run");
         socket.send(JSON.stringify(message));
       } catch (error) {
+        if (!activeAgentRunIdRef.current) {
+          // Without an active run nothing else will leave the "connecting" state set while opening the socket.
+          setAgentRunStatus("idle");
+          stopAgentSocketHeartbeat();
+          resetAgentSocketReconnectState();
+        }
         addAgentMessage({
           role: "error",
           content: error instanceof Error ? error.message : t("agentSocketFailed")
@@ -7050,6 +8954,9 @@ export function App() {
     const runId = `agent-plan-run-${crypto.randomUUID()}`;
     ensureCurrentAgentConversationId();
     activeAgentRunIdRef.current = runId;
+    resumeAgentRunIdRef.current = null;
+    writeRecoverableAgentRun(null);
+    writeStoredAgentRunSession({ runId, connectionId: agentConnectionIdRef.current ?? undefined });
     setAgentRunStatus("connecting");
 
     try {
@@ -7060,7 +8967,21 @@ export function App() {
           t
         });
       }
+
+      // The plan action can be cancelled or replaced while references are read or the socket connects.
+      if (activeAgentRunIdRef.current !== runId) {
+        return;
+      }
+
       const socket = await ensureAgentSocket();
+      if (activeAgentRunIdRef.current !== runId) {
+        return;
+      }
+
+      if (socket.readyState !== WebSocket.OPEN) {
+        throw new Error(t("agentSocketFailed"));
+      }
+
       clearCanvasAgentPlanNodes();
       if (selectedReferences) {
         agentPlanSelectedReferencesRef.current.set(plan.id, selectedReferences);
@@ -7077,9 +8998,13 @@ export function App() {
       socket.send(JSON.stringify(message));
       setAgentRunStatus("running");
     } catch (error) {
-      if (activeAgentRunIdRef.current === runId) {
-        activeAgentRunIdRef.current = null;
+      if (activeAgentRunIdRef.current !== runId) {
+        return;
       }
+
+      activeAgentRunIdRef.current = null;
+      clearPersistedAgentRun();
+          resumeAgentRunIdRef.current = null;
       setAgentRunStatus("idle");
       stopAgentSocketHeartbeat();
       resetAgentSocketReconnectState();
@@ -7127,21 +9052,29 @@ export function App() {
         route={route}
         onNavigate={navigateToRoute}
         onOpenProviderConfig={() => setIsProviderConfigDialogOpen(true)}
+        onPreloadCanvas={preloadCanvasStage}
         onPreloadGallery={preloadGalleryPage}
         onPreloadPool={preloadPromptPoolPage}
       />
       {route === "home" ? (
-        <HomePage
-          authError={authError}
-          authStatus={authStatus}
-          isAuthLoading={isAuthLoading}
-          isCodexStarting={codexLoginStatus === "starting"}
-          onOpenProviderConfig={() => setIsProviderConfigDialogOpen(true)}
-          onOpenGallery={() => navigateToRoute("gallery")}
-          onStartCodexLogin={startCodexLogin}
-        />
+        <Suspense fallback={null}>
+          <LazyHomePage
+            authError={authError}
+            authStatus={authStatus}
+            isAuthLoading={isAuthLoading}
+            isCodexStarting={codexLoginStatus === "starting"}
+            onOpenProviderConfig={() => setIsProviderConfigDialogOpen(true)}
+            onOpenGallery={() => navigateToRoute("gallery")}
+            onStartCodexLogin={startCodexLogin}
+          />
+        </Suspense>
       ) : null}
-      <main className="app-shell app-view relative flex min-h-0 overflow-hidden bg-neutral-950 text-neutral-900" data-active-route={route} hidden={route !== "canvas"}>
+      <main
+        className="app-shell app-view relative flex min-h-0 overflow-hidden bg-neutral-950 text-neutral-900"
+        data-active-route={route}
+        data-sidebar-collapsed={isSidePanelCollapsed ? "true" : "false"}
+        hidden={route !== "canvas"}
+      >
       <section
         className="relative min-w-0 flex-1 bg-neutral-100 outline-none"
         aria-label={t("appCanvasAria")}
@@ -7149,17 +9082,62 @@ export function App() {
         ref={canvasShellRef}
         tabIndex={-1}
       >
-        {isProjectLoaded ? (
-          <Tldraw
-            assets={canvasAssetStore}
-            components={tldrawComponents}
-            licenseKey={TLDRAW_LICENSE_KEY}
-            options={tldrawOptions}
-            snapshot={projectSnapshot}
-            shapeUtils={shapeUtils}
-            user={tldrawUser}
-            onMount={handleEditorMount}
-          />
+        {isProjectLoaded && (route === "canvas" || hasOpenedCanvas) ? (
+          <Suspense
+            fallback={
+              <div className="canvas-loading-state" data-testid="canvas-stage-loading" role="status">
+                <Loader2 className="size-5 animate-spin" aria-hidden="true" />
+                <p className="text-sm font-semibold text-neutral-800">{t("canvasLoadingTitle")}</p>
+              </div>
+            }
+          >
+            <LazyCanvasStage
+              locale={locale}
+              onDarkModeChange={setIsCanvasDarkMode}
+              onEditorMount={handleEditorMount}
+              onHelpersReady={handleCanvasStageHelpers}
+              onLocaleChange={setLocale}
+              onOpenImageEditor={openImageEditorFromToolbar}
+              snapshot={projectSnapshot}
+            />
+          </Suspense>
+        ) : isProjectLoadFailed ? (
+          <div className="canvas-loading-state" data-testid="canvas-load-error" role="alert">
+            <BrandMark className="brand-mark--large" />
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-red-700">{saveErrorText}</p>
+              {projectDraftCandidate ? (
+                <p className="mt-2 max-w-md text-xs text-amber-800" data-testid="project-draft-available">
+                  {t("projectDraftAvailable")}
+                </p>
+              ) : null}
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button className="secondary-action" data-testid="project-load-retry" type="button" onClick={retryProjectLoad}>
+                  {t("projectLoadRetry")}
+                </button>
+                {projectDraftCandidate?.baseUpdatedAt ? (
+                  <button
+                    className="secondary-action"
+                    data-testid="project-draft-restore"
+                    type="button"
+                    onClick={() => void restoreProjectDraftCandidate()}
+                  >
+                    {t("projectDraftRestore")}
+                  </button>
+                ) : null}
+                {projectDraftCandidate ? (
+                  <button
+                    className="secondary-action"
+                    data-testid="project-draft-discard"
+                    type="button"
+                    onClick={discardProjectDraftCandidate}
+                  >
+                    {t("projectDraftDiscard")}
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </div>
         ) : (
           <div className="canvas-loading-state">
             <BrandMark className="brand-mark--large" />
@@ -7169,6 +9147,47 @@ export function App() {
             </div>
           </div>
         )}
+        {isProjectLoaded && projectDraftCandidate ? (
+          <div
+            className="absolute left-1/2 top-4 z-30 w-[min(92%,42rem)] -translate-x-1/2 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950 shadow-lg"
+            data-testid="project-draft-mismatch"
+            role="status"
+          >
+            <p className="font-semibold">{t("projectDraftAvailable")}</p>
+            <p className="mt-1 text-xs text-amber-800">
+              {t("projectDraftMismatch", { time: formatDateTime(new Date(projectDraftCandidate.savedAt).toISOString(), { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" }) })}
+            </p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {projectDraftCandidate.baseUpdatedAt ? (
+                <button
+                  className="secondary-action"
+                  data-testid="project-draft-restore"
+                  type="button"
+                  onClick={() => void restoreProjectDraftCandidate()}
+                >
+                  {t("projectDraftRestore")}
+                </button>
+              ) : null}
+              <button
+                className="secondary-action"
+                data-testid="project-draft-discard"
+                type="button"
+                onClick={discardProjectDraftCandidate}
+              >
+                {t("projectDraftDiscard")}
+              </button>
+            </div>
+          </div>
+        ) : null}
+        {projectDraftRecovered ? (
+          <div
+            className="pointer-events-none absolute bottom-4 left-1/2 z-20 -translate-x-1/2 rounded-full border border-emerald-300 bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-900 shadow"
+            data-testid="project-draft-recovered"
+            role="status"
+          >
+            {t("projectDraftRecovered")}
+          </div>
+        ) : null}
       </section>
 
       {isMobileDrawer && isAiPanelOpen ? (
@@ -7220,12 +9239,23 @@ export function App() {
         aria-modal={isMobileDrawer && isAiPanelOpen ? true : undefined}
         className="ai-panel fixed inset-y-0 right-0 z-20 flex flex-col border-l border-neutral-200 bg-white shadow-2xl shadow-neutral-950/15"
         data-drawer-state={isAiPanelOpen ? "open" : "closed"}
+        data-sidebar-collapsed={isSidePanelCollapsed ? "true" : "false"}
         data-testid="ai-panel"
         id="ai-panel"
         role={isMobileDrawer ? "dialog" : "complementary"}
         {...(isMobileDrawer && !isAiPanelOpen ? { inert: "" } : {})}
       >
-        <div className="border-b border-neutral-200 px-5 py-4">
+        <button
+          aria-label={t("generationPanelCollapse")}
+          className="ai-panel-collapse-toggle"
+          data-testid="sidebar-collapse"
+          title={t("generationPanelCollapse")}
+          type="button"
+          onClick={() => setIsSidePanelCollapsed(true)}
+        >
+          <ChevronRight className="size-3.5" aria-hidden="true" />
+        </button>
+        <div className="border-b border-neutral-200 px-4 py-2.5">
           <div className="flex items-start justify-between gap-3">
             <div className="brand-lockup">
               <BrandMark />
@@ -7312,22 +9342,32 @@ export function App() {
 
         {panelTab === "manual" ? (
         <>
-        <div className="ai-panel-body ai-panel-tab-panel ai-panel-tab-panel--body flex-1 space-y-5 overflow-y-auto px-5 py-5" data-tab="manual">
-          {saveError ? (
-            <p className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" data-testid="save-error">
-              {saveError}
-            </p>
+        <div className="ai-panel-body ai-panel-tab-panel ai-panel-tab-panel--body flex-1 space-y-2.5 overflow-y-auto px-4 py-3" data-tab="manual">
+          {saveErrorText ? (
+            <div className="flex items-center justify-between gap-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" data-testid="save-error">
+              <p className="min-w-0">{saveErrorText}</p>
+              {isProjectLoadFailed || hasProjectSaveConflict ? (
+                <button
+                  className="secondary-action shrink-0"
+                  data-testid={isProjectLoadFailed ? "project-load-retry-panel" : "project-save-reload"}
+                  type="button"
+                  onClick={retryProjectLoad}
+                >
+                  {isProjectLoadFailed ? t("projectLoadRetry") : t("projectReloadLatest")}
+                </button>
+              ) : null}
+            </div>
           ) : null}
 
           <div data-testid="generation-mode-control">
             <span className="control-label">{t("generationModeLabel")}</span>
-            <div className="mt-2 grid grid-cols-2 gap-2" role="group" aria-label={t("generationModeAria")}>
+            <div className="mt-1.5 grid grid-cols-2 gap-2" role="group" aria-label={t("generationModeAria")}>
               <button
                 className={generationMode === "text" ? "segmented-control h-9 text-xs is-active" : "segmented-control h-9 text-xs"}
                 type="button"
                 aria-pressed={generationMode === "text"}
                 data-testid="mode-text"
-                onClick={() => setGenerationMode("text")}
+                onClick={() => selectGenerationMode("text")}
               >
                 {t("modeLabel", { mode: "generate" })}
               </button>
@@ -7338,7 +9378,7 @@ export function App() {
                 type="button"
                 aria-pressed={generationMode === "reference"}
                 data-testid="mode-reference"
-                onClick={() => setGenerationMode("reference")}
+                onClick={() => selectGenerationMode("reference")}
               >
                 {t("modeLabel", { mode: "edit" })}
               </button>
@@ -7349,7 +9389,7 @@ export function App() {
             <span className="control-label">{t("generationPromptLabel")}</span>
             <textarea
               aria-invalid={Boolean(promptValidationMessage)}
-              className="prompt-textarea mt-2 h-32 w-full resize-none rounded-md border border-neutral-300 bg-white px-3 py-2 text-sm leading-6 text-neutral-950 outline-none transition focus:border-cyan-500 focus:ring-2 focus:ring-cyan-100"
+              className="prompt-textarea mt-1.5 h-24 w-full resize-y rounded-md border border-neutral-300 bg-white px-3 py-2 text-sm leading-6 text-neutral-950 outline-none transition focus:border-cyan-500 focus:ring-2 focus:ring-cyan-100"
               id="prompt-input"
               name="prompt"
               placeholder={t("generationPromptPlaceholder")}
@@ -7359,45 +9399,45 @@ export function App() {
             />
           </label>
 
-          {!trimmedPrompt ? (
-            <div className="-mt-3 flex flex-wrap gap-2" data-testid="prompt-starters">
-              {promptStarters.map((starter) => (
-                <button
-                  className="prompt-chip"
-                  key={starter.labelKey}
-                  type="button"
-                  title={t(starter.promptKey)}
-                  data-testid="prompt-starter-chip"
-                  onClick={() => applyPromptStarter(t(starter.promptKey))}
-                >
-                  {t(starter.labelKey)}
-                </button>
-              ))}
-            </div>
-          ) : null}
+          <div className="prompt-starter-grid -mt-3" data-testid="prompt-starters">
+            {promptStarters.map((starter) => (
+              <button
+                className="prompt-chip"
+                key={starter.labelKey}
+                type="button"
+                title={t(starter.promptKey)}
+                data-testid="prompt-starter-chip"
+                onClick={() => applyPromptStarter(t(starter.promptKey), starter.transparentBackground)}
+              >
+                {t(starter.labelKey)}
+              </button>
+            ))}
+          </div>
 
           {isReferenceMode ? (
             <section
-              className={`rounded-md border px-3 py-3 ${
+              className={`rounded-md border px-3 py-2.5 ${
                 isReferenceReady ? "border-blue-200 bg-blue-50 text-blue-800" : "border-neutral-200 bg-neutral-50 text-neutral-600"
               }`}
-              data-reference-state={referenceSelection.status}
+              data-reference-state={effectiveReferenceSelection.status}
               data-testid="reference-state"
             >
               <div className="flex items-start gap-2">
                 <ImageIcon className={`mt-0.5 size-4 ${isReferenceReady ? "text-blue-600" : "text-neutral-400"}`} aria-hidden="true" />
                 <div className="min-w-0">
                   <p className="text-sm font-semibold">
-                    {referenceSelection.status === "ready"
-                      ? t("generationReferenceReady", { count: referenceSelection.references.length })
+                    {effectiveReferenceSelection.status === "ready"
+                      ? t("generationReferenceReady", { count: effectiveReferenceSelection.references.length })
                       : t("generationReferenceNeed", { max: MAX_REFERENCE_IMAGES })}
                   </p>
-                  <p className="mt-1 text-xs leading-5" data-testid="reference-hint">
-                    {referenceSelection.hint}
-                  </p>
-                  {referenceSelection.status === "ready" ? (
+                  {effectiveReferenceSelection.status !== "none" ? (
+                    <p className="mt-1 text-xs leading-5" data-testid="reference-hint">
+                      {effectiveReferenceSelection.hint}
+                    </p>
+                  ) : null}
+                  {effectiveReferenceSelection.status === "ready" ? (
                     <div className="reference-preview-list">
-                      {referenceSelection.references.map((reference, index) => (
+                      {effectiveReferenceSelection.references.map((reference, index) => (
                         <div className="reference-preview-card" key={`${reference.sourceUrl}-${index}`}>
                           <span className="reference-preview-card__index">{index + 1}</span>
                           <img
@@ -7409,6 +9449,16 @@ export function App() {
                             {reference.name}
                             <span>{Math.round(reference.width)} x {Math.round(reference.height)}</span>
                           </p>
+                          <button
+                            aria-label={t("generationReferenceRemoveOne", { index: index + 1 })}
+                            className="reference-preview-card__remove"
+                            data-testid="reference-remove"
+                            title={t("generationReferenceRemoveOne", { index: index + 1 })}
+                            type="button"
+                            onClick={() => removeReferenceAt(index)}
+                          >
+                            <X className="size-3.5" aria-hidden="true" />
+                          </button>
                         </div>
                       ))}
                       <button
@@ -7422,8 +9472,54 @@ export function App() {
                       </button>
                     </div>
                   ) : null}
+
+                  {isReferenceReady && effectiveReferenceSelection.references.length === 1 ? (
+                    <CanvasEditTools
+                      canvasMarkupShapeCount={canvasEditSupportsShapes ? canvasMarkupShapeCount : 0}
+                      canvasMaskStrokeCount={canvasEditSupportsShapes ? canvasMaskStrokeCount : 0}
+                      hasLocalAsset={Boolean(canvasEditTargetAssetId)}
+                      isCanvasMarkupAnnotating={isCanvasMarkupAnnotating}
+                      isCanvasMaskPainting={isCanvasMaskPainting}
+                      isMarkupIgnored={ignoreCanvasMarkupOnce}
+                      isMaskIgnored={ignoreCanvasMaskOnce}
+                      isRotated={canvasEditTarget?.isRotated === true}
+                      key={canvasEditTarget?.shapeId}
+                      markupSource={markupSource}
+                      maskSource={maskSource}
+                      onIgnoreMask={setIgnoreCanvasMaskOnce}
+                      onIgnoreMarkup={setIgnoreCanvasMarkupOnce}
+                      onOpenEditor={openImageEditor}
+                      onRemoveCanvasShapes={removeCanvasEditShapes}
+                      onRemoveDraft={removeEditDraft}
+                      onToggleCanvasMarkup={toggleCanvasMarkupAnnotating}
+                      onToggleCanvasMask={toggleCanvasMaskPainting}
+                    />
+                  ) : null}
+                  {isReferenceReady && effectiveReferenceSelection.references.length > 1 ? (
+                    <p className="canvas-edit-tools__note" data-testid="canvas-edit-single-image-only">
+                      {t("canvasEditSingleImageOnly")}
+                    </p>
+                  ) : null}
                 </div>
               </div>
+            </section>
+          ) : null}
+
+          {!isReferenceMode && selectedImageCount > 0 ? (
+            <section className="canvas-reference-invite" data-testid="reference-invite">
+              <ImageIcon className="size-4 shrink-0" aria-hidden="true" />
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-semibold">{t("generationReferenceInviteTitle", { count: selectedImageCount })}</p>
+                <p className="mt-0.5 text-xs leading-5">{t("generationReferenceInviteBody")}</p>
+              </div>
+              <button
+                className="secondary-action h-9 shrink-0 px-2 text-xs"
+                data-testid="reference-invite-action"
+                type="button"
+                onClick={() => selectGenerationMode("reference")}
+              >
+                {t("generationReferenceInviteAction")}
+              </button>
             </section>
           ) : null}
 
@@ -7446,43 +9542,61 @@ export function App() {
           </label>
 
           <div>
-            <span className="control-label">{t("generationSizeLabel")}</span>
-            <div className="size-selector-grid">
-              <label>
-                <span className="control-label control-label--subtle">{t("generationResolutionLabel")}</span>
-                <select
-                  className="field-control"
-                  id="resolution-preset"
-                  name="resolutionPreset"
-                  value={resolutionPresetId}
-                  data-testid="resolution-preset"
-                  onChange={(event) => selectResolutionPreset(event.target.value)}
-                >
-                  {RESOLUTION_PRESETS.map((preset) => (
-                    <option key={preset.id} value={preset.id}>
-                      {preset.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span className="control-label control-label--subtle">{t("generationAspectRatioLabel")}</span>
-                <select
-                  className="field-control"
-                  id="aspect-ratio-preset"
-                  name="aspectRatioPreset"
-                  value={aspectRatioPresetId}
-                  data-testid="aspect-ratio-preset"
-                  onChange={(event) => selectAspectRatioPreset(event.target.value)}
-                >
-                  {ASPECT_RATIO_PRESETS.map((preset) => (
-                    <option key={preset.id} value={preset.id}>
-                      {preset.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
+            {isReferenceReady && primaryReference ? (
+              <div className="size-label-row size-label-row--reference">
+                <label className="reference-size-match" title={t("generationReferenceSizeFirstHint")}>
+                  <input
+                    checked={matchReferenceSize}
+                    className="size-4 shrink-0 accent-amber-600"
+                    data-testid="match-reference-size"
+                    type="checkbox"
+                    onChange={(event) => setMatchReferenceSize(event.target.checked)}
+                  />
+                  <span>{t("generationMatchReferenceSize")}</span>
+                  <small>{`${primaryReference.width} x ${primaryReference.height}`}</small>
+                </label>
+              </div>
+            ) : null}
+            {isMatchingReferenceSize ? null : (
+              <div className="size-selector-grid">
+                <label>
+                  <span className="control-label control-label--subtle">{t("generationResolutionLabel")}</span>
+                  <select
+                    className="field-control"
+                    id="resolution-preset"
+                    name="resolutionPreset"
+                    disabled={isMatchingReferenceSize}
+                    value={resolutionPresetId}
+                    data-testid="resolution-preset"
+                    onChange={(event) => selectResolutionPreset(event.target.value)}
+                  >
+                    {RESOLUTION_PRESETS.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  <span className="control-label control-label--subtle">{t("generationAspectRatioLabel")}</span>
+                  <select
+                    className="field-control"
+                    id="aspect-ratio-preset"
+                    name="aspectRatioPreset"
+                    disabled={isMatchingReferenceSize}
+                    value={aspectRatioPresetId}
+                    data-testid="aspect-ratio-preset"
+                    onChange={(event) => selectAspectRatioPreset(event.target.value)}
+                  >
+                    {ASPECT_RATIO_PRESETS.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            )}
             <div className="size-summary" data-testid="computed-size">
               {t("generationComputedSize", {
                 size:
@@ -7490,6 +9604,9 @@ export function App() {
                     ? t("customSize")
                     : `${width} x ${height}`
               })}
+              {isMatchingReferenceSize ? (
+                <span className="size-summary__follow">{t("generationReferenceSizeFollowing")}</span>
+              ) : null}
             </div>
           </div>
 
@@ -7499,6 +9616,7 @@ export function App() {
               <input
                 className="field-control"
                 id="custom-width"
+                disabled={isMatchingReferenceSize}
                 min={MIN_IMAGE_DIMENSION}
                 max={MAX_IMAGE_DIMENSION}
                 name="width"
@@ -7514,6 +9632,7 @@ export function App() {
               <input
                 className="field-control"
                 id="custom-height"
+                disabled={isMatchingReferenceSize}
                 min={MIN_IMAGE_DIMENSION}
                 max={MAX_IMAGE_DIMENSION}
                 name="height"
@@ -7528,47 +9647,42 @@ export function App() {
 
           <div>
             <span className="control-label">{t("generationCountLabel")}</span>
-            <div className="mt-2 grid grid-cols-3 gap-2">
+            <div className="count-row mt-1.5 gap-2">
               {PRIMARY_GENERATION_COUNTS.map((item) => (
                 <button
                   className={item === count ? "segmented-control is-active" : "segmented-control"}
                   key={item}
                   type="button"
-                  onClick={() => setCount(item)}
+                  onClick={() => selectGenerationCount(item)}
                 >
                   {item}
                 </button>
               ))}
+              <input
+                aria-label={t("generationCountManualLabel")}
+                className="field-control count-manual-input min-w-0"
+                data-testid="generation-count-input"
+                max={MAX_GENERATION_COUNT}
+                min={1}
+                placeholder={t("generationCountManualPlaceholder")}
+                step={1}
+                type="number"
+                value={countInputValue}
+                onBlur={commitGenerationCountInput}
+                onChange={(event) => updateGenerationCountInput(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.currentTarget.blur();
+                  }
+                }}
+              />
             </div>
-
-            <details className="group mt-2 rounded-md border border-neutral-200 bg-neutral-50">
-              <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-sm font-medium text-neutral-800">
-                <span>{isExtendedCountSelected ? t("generationMoreCountSelected", { count }) : t("generationMoreCount")}</span>
-                <ChevronDown className="size-4 shrink-0 text-neutral-500 transition group-open:rotate-180" aria-hidden="true" />
-              </summary>
-              <div className="grid grid-cols-2 gap-2 border-t border-neutral-200 px-3 py-3">
-                {EXTENDED_GENERATION_COUNTS.map((item) => (
-                  <button
-                    className={item === count ? "segmented-control is-active" : "segmented-control"}
-                    key={item}
-                    type="button"
-                    onClick={() => setCount(item)}
-                  >
-                    {item}
-                  </button>
-                ))}
-              </div>
-            </details>
           </div>
 
-          <details className="rounded-md border border-neutral-200 bg-neutral-50">
-            <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-3 text-sm font-medium text-neutral-800">
-              {t("generationAdvanced")}
-              <ChevronDown className="size-4 text-neutral-500" aria-hidden="true" />
-            </summary>
-            <div className="space-y-4 border-t border-neutral-200 px-3 py-4">
-              <label className="block">
-                <span className="control-label">{t("generationQualityLabel")}</span>
+          <div className="advanced-settings" aria-label={t("generationAdvanced")}>
+            <div className="advanced-row">
+              <label className="advanced-field">
+                <span className="control-label control-label--subtle">{t("generationQualityLabel")}</span>
                 <select
                   className="field-control"
                   id="quality-select"
@@ -7585,8 +9699,8 @@ export function App() {
                 </select>
               </label>
 
-              <label className="block">
-                <span className="control-label">{t("generationOutputFormatLabel")}</span>
+              <label className="advanced-field">
+                <span className="control-label control-label--subtle">{t("generationOutputFormatLabel")}</span>
                 <select
                   className="field-control"
                   id="format-select"
@@ -7596,14 +9710,36 @@ export function App() {
                   onChange={(event) => setOutputFormat(event.target.value as OutputFormat)}
                 >
                   {OUTPUT_FORMATS.map((item) => (
-                    <option key={item} value={item}>
+                    <option disabled={transparentBackground && item === "jpeg"} key={item} value={item}>
                       {t("outputFormatLabel", { format: item })}
                     </option>
                   ))}
                 </select>
               </label>
+
+              <label
+                className="advanced-toggle"
+                title={t("generationTransparentBackgroundHint")}
+              >
+                <input
+                  checked={transparentBackground}
+                  className="size-4 shrink-0 accent-amber-600"
+                  data-testid="transparent-background-toggle"
+                  id="transparent-background-toggle"
+                  name="transparentBackground"
+                  type="checkbox"
+                  onChange={(event) => {
+                    const enabled = event.target.checked;
+                    setTransparentBackground(enabled);
+                    if (enabled) {
+                      setOutputFormat("png");
+                    }
+                  }}
+                />
+                <span>{t("generationTransparentBackgroundShort")}</span>
+              </label>
             </div>
-          </details>
+          </div>
 
           <section className="space-y-3" data-history-expanded={isHistoryExpanded} data-testid="generation-history">
             <div className="flex items-center justify-between gap-3">
@@ -7646,29 +9782,52 @@ export function App() {
                       data-testid="history-record"
                       key={record.id}
                     >
+                      {downloadableAsset ? (
+                        <button
+                          aria-label={t("generationHistoryLocate", { excerpt })}
+                          className="history-thumb"
+                          data-testid="history-thumbnail"
+                          title={t("historyLocate")}
+                          type="button"
+                          onClick={() => locateHistoryRecord(record)}
+                        >
+                          <img alt="" src={assetPreviewUrl(downloadableAsset.id, 96)} />
+                        </button>
+                      ) : (
+                        <span className="history-thumb history-thumb--empty" data-testid="history-thumbnail" aria-hidden="true">
+                          <ImageIcon className="size-4" />
+                        </span>
+                      )}
                       <div className="min-w-0 flex-1">
                         <div className="flex min-w-0 items-center gap-2">
                           <span className={`history-status-pill ${historyStatusStyles[record.status]}`}>
                             {t("statusLabel", { status: record.status })}
                           </span>
                           <span className="truncate text-xs text-neutral-500">{t("modeLabel", { mode: record.mode })}</span>
+                          {record.maskUsed ? (
+                            <span className="history-status-pill history-status--mask" data-testid="history-record-mask">
+                              {t("generationMaskUsedBadge")}
+                            </span>
+                          ) : null}
                         </div>
-                        <p className="mt-1 truncate text-sm font-medium leading-5 text-neutral-950" title={record.prompt}>
+                        <p className="history-prompt mt-1 text-sm font-medium leading-5 text-neutral-950" title={record.prompt}>
                           {excerpt}
                         </p>
-                        <dl className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-xs leading-5 text-neutral-500">
+                        <dl className="history-meta mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-xs leading-5 text-neutral-500">
                           <div className="inline-flex items-center gap-1">
                             <dt className="sr-only">{t("generationHistorySize")}</dt>
                             <dd>
                               {record.size.width} x {record.size.height}
                             </dd>
                           </div>
-                          <div className="inline-flex items-center gap-1">
-                            <dt className="sr-only">{t("generationHistoryOutputCount")}</dt>
-                            <dd>
-                              {t("generationImageOutputCount", { successful: successfulOutputCount(record), total: totalOutputs })}
-                            </dd>
-                          </div>
+                          {totalOutputs > 1 ? (
+                            <div className="inline-flex items-center gap-1">
+                              <dt className="sr-only">{t("generationHistoryOutputCount")}</dt>
+                              <dd>
+                                {t("generationImageOutputCount", { successful: successfulOutputCount(record), total: totalOutputs })}
+                              </dd>
+                            </div>
+                          ) : null}
                           <div className="inline-flex items-center gap-1">
                             <dt className="sr-only">{t("generationHistoryCreatedAt")}</dt>
                             <dd>{formatCreatedTime(record.createdAt, formatDateTime)}</dd>
@@ -7750,7 +9909,7 @@ export function App() {
           </section>
         </div>
 
-        <div className="ai-panel-actions ai-panel-tab-panel ai-panel-tab-panel--actions grid grid-cols-1 gap-3 border-t border-neutral-200 bg-white px-5 py-4" data-tab="manual">
+        <div className="ai-panel-actions ai-panel-tab-panel ai-panel-tab-panel--actions grid grid-cols-1 gap-2 border-t border-neutral-200 bg-white px-4 py-2.5" data-tab="manual">
           {panelStatus ? (
             <div
               aria-live={panelStatus.tone === "progress" ? "polite" : "assertive"}
@@ -7763,9 +9922,11 @@ export function App() {
           ) : null}
           <button
             className="primary-action"
-            disabled={!canGenerate}
+            disabled={!canGenerate || isPreparingReference}
             type="button"
             data-generation-mode={generationMode}
+            data-edit-mask={maskSource ? maskSource : undefined}
+            data-edit-markup={markupSource ? markupSource : undefined}
             data-reference-mode={isReferenceReady ? "edit" : "generate"}
             data-testid="generate-button"
             title={validationMessage || undefined}
@@ -7776,17 +9937,35 @@ export function App() {
             ) : (
               <Square className="size-4" aria-hidden="true" />
             )}
-            {generationMode === "reference" ? t("generationStartReference") : t("generationStartText")}
+            {isPreparingReference
+              ? t("canvasEditPreparing")
+              : isReferenceReady && maskSource
+                ? t("generationStartMask")
+                : isReferenceReady && markupSource
+                  ? t("generationStartMarkup")
+                  : generationMode === "reference"
+                    ? t("generationStartReference")
+                    : t("generationStartText")}
           </button>
         </div>
         </>
         ) : (
         <>
-        <div className="ai-panel-body ai-panel-tab-panel ai-panel-tab-panel--body agent-panel-body flex-1 px-5 py-4" data-tab="agent" data-testid="agent-tab-panel">
-          {saveError ? (
-            <p className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" data-testid="save-error">
-              {saveError}
-            </p>
+        <div className="ai-panel-body ai-panel-tab-panel ai-panel-tab-panel--body agent-panel-body flex-1 px-4 py-3" data-tab="agent" data-testid="agent-tab-panel">
+          {saveErrorText ? (
+            <div className="flex items-center justify-between gap-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" data-testid="save-error">
+              <p className="min-w-0">{saveErrorText}</p>
+              {isProjectLoadFailed || hasProjectSaveConflict ? (
+                <button
+                  className="secondary-action shrink-0"
+                  data-testid={isProjectLoadFailed ? "project-load-retry-panel" : "project-save-reload"}
+                  type="button"
+                  onClick={retryProjectLoad}
+                >
+                  {isProjectLoadFailed ? t("projectLoadRetry") : t("projectReloadLatest")}
+                </button>
+              ) : null}
+            </div>
           ) : null}
 
           <div className="agent-chat-head" data-testid="agent-config-state" data-configured={isAgentConfigured}>
@@ -7883,6 +10062,35 @@ export function App() {
               t={t}
               onCopy={() => void copyAgentTrace()}
             />
+          ) : null}
+
+          {hasAgentConversationConflict ? (
+            <div
+              className="mb-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+              data-testid="agent-conversation-conflict"
+              role="status"
+            >
+              <p className="font-medium">{t("agentConversationConflictTitle")}</p>
+              <p className="mt-0.5 text-xs text-amber-800">{t("agentConversationConflictCopy")}</p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <button
+                  className="secondary-action"
+                  data-testid="agent-conversation-conflict-load"
+                  type="button"
+                  onClick={() => void loadLatestAgentConversationAfterConflict()}
+                >
+                  {t("agentConversationConflictLoadLatest")}
+                </button>
+                <button
+                  className="secondary-action"
+                  data-testid="agent-conversation-conflict-overwrite"
+                  type="button"
+                  onClick={overwriteLatestAgentConversationAfterConflict}
+                >
+                  {t("agentConversationConflictOverwrite")}
+                </button>
+              </div>
+            </div>
           ) : null}
 
           <section className="agent-transcript" aria-label={t("agentTranscriptLabel")} data-testid="agent-transcript" ref={agentTranscriptRef}>
@@ -7997,7 +10205,7 @@ export function App() {
           </section>
         </div>
 
-        <div className="ai-panel-actions ai-panel-tab-panel ai-panel-tab-panel--actions agent-panel-actions agent-composer-shell border-t border-neutral-200 bg-white px-5 py-4" data-tab="agent">
+        <div className="ai-panel-actions ai-panel-tab-panel ai-panel-tab-panel--actions agent-panel-actions agent-composer-shell border-t border-neutral-200 bg-white px-4 py-2.5" data-tab="agent">
           <div className="agent-param-bar">
             <div className="agent-param-group">
               <button
@@ -8185,6 +10393,35 @@ export function App() {
                   </label>
                 </div>
               </div>
+              <div className="agent-parameter-popover__section" data-testid="agent-image-text-section">
+                <div className="agent-parameter-popover__section-head">
+                  <span className="control-label">{t("agentImageTextLabel")}</span>
+                  <strong>{agentImageTextMode === "render" ? t("agentImageTextRender") : t("agentImageTextLayout")}</strong>
+                </div>
+                <div className="agent-image-text-options">
+                  <button
+                    aria-pressed={agentImageTextMode === "layout"}
+                    className={agentImageTextMode === "layout" ? "segmented-control h-9 text-xs is-active" : "segmented-control h-9 text-xs"}
+                    data-testid="agent-image-text-layout"
+                    type="button"
+                    onClick={() => setAgentImageTextMode("layout")}
+                  >
+                    {t("agentImageTextLayout")}
+                  </button>
+                  <button
+                    aria-pressed={agentImageTextMode === "render"}
+                    className={agentImageTextMode === "render" ? "segmented-control h-9 text-xs is-active" : "segmented-control h-9 text-xs"}
+                    data-testid="agent-image-text-render"
+                    type="button"
+                    onClick={() => setAgentImageTextMode("render")}
+                  >
+                    {t("agentImageTextRender")}
+                  </button>
+                </div>
+                <p className="agent-inline-hint">
+                  {agentImageTextMode === "render" ? t("agentImageTextRenderHint") : t("agentImageTextLayoutHint")}
+                </p>
+              </div>
               {agentDefaultsValidationMessage ? (
                 <p className="agent-inline-warning" role="alert">
                   {agentDefaultsValidationMessage}
@@ -8326,6 +10563,19 @@ export function App() {
         )}
       </aside>
 
+      {isSidePanelCollapsed && !isMobileDrawer ? (
+        <button
+          aria-label={t("generationPanelExpand")}
+          className="ai-panel-restore-toggle"
+          data-testid="sidebar-restore"
+          title={t("generationPanelExpand")}
+          type="button"
+          onClick={() => setIsSidePanelCollapsed(false)}
+        >
+          <ChevronLeft className="size-4" aria-hidden="true" />
+        </button>
+      ) : null}
+
       {isAgentHistoryOpen ? (
         <AgentHistoryDialog
           conversation={selectedAgentConversation}
@@ -8333,18 +10583,50 @@ export function App() {
           formatDateTime={formatDateTime}
           isDetailLoading={isAgentHistoryDetailLoading}
           isLoading={isAgentHistoryLoading}
+          isLoadingMore={isAgentHistoryLoadingMore}
+          hasMore={agentHistoryHasMore}
           isRestoringDisabled={isAgentRunning}
           selectedConversationId={selectedAgentHistoryId}
           summaries={agentHistorySummaries}
           t={t}
           onClose={closeAgentHistoryDialog}
           onCopyTrace={(conversation) => void copyAgentConversationTrace(conversation)}
+          onLoadMore={() => void loadAgentHistorySummaries({ append: true })}
           onRestore={restoreAgentConversation}
           onSelectConversation={selectAgentHistoryConversation}
         />
       ) : null}
 
-      {isAgentSkillDialogOpen ? <AgentSkillDialog onClose={() => setIsAgentSkillDialogOpen(false)} /> : null}
+      {isAgentSkillDialogOpen ? (
+        <Suspense fallback={null}>
+          <LazyAgentSkillDialog onClose={() => setIsAgentSkillDialogOpen(false)} />
+        </Suspense>
+      ) : null}
+      {imageEditorTarget ? (
+        <Suspense fallback={null}>
+          {imageEditorTarget.kind === "mask" ? (
+            <LazyMaskEditorDialog
+              imageUrl={assetInlineUrl(imageEditorTarget.localAssetId)}
+              initialMaskDataUrl={maskDrafts[imageEditorTarget.localAssetId]?.maskDataUrl}
+              key={imageEditorTarget.localAssetId}
+              open
+              onClose={() => setImageEditorTarget(null)}
+              onRemove={() => removeMaskDraft(imageEditorTarget.localAssetId)}
+              onSave={(result) => saveMaskDraft(imageEditorTarget.localAssetId, result)}
+            />
+          ) : (
+            <LazySketchBoardDialog
+              imageUrl={assetInlineUrl(imageEditorTarget.localAssetId)}
+              initialMarkupDataUrl={markupDrafts[imageEditorTarget.localAssetId]?.markupDataUrl}
+              key={imageEditorTarget.localAssetId}
+              open
+              onClose={() => setImageEditorTarget(null)}
+              onRemove={() => removeMarkupDraft(imageEditorTarget.localAssetId)}
+              onSave={(result) => saveMarkupDraft(imageEditorTarget.localAssetId, result)}
+            />
+          )}
+        </Suspense>
+      ) : null}
 
       {isStorageDialogOpen ? (
         <div className="app-modal-backdrop fixed inset-0 z-[3000] flex items-center justify-center bg-neutral-950/45 px-4 py-6" data-testid="storage-dialog">
@@ -8715,15 +10997,17 @@ export function App() {
       ) : null}
       </main>
       {isProviderConfigDialogOpen ? (
-        <ProviderConfigDialog
-          isAuthLoading={isAuthLoading}
-          isCodexStarting={codexLoginStatus === "starting"}
-          onClose={closeProviderConfigDialog}
-          onLogoutCodex={logoutCodexSession}
-          onRefreshAgentConfig={loadAgentConfig}
-          onRefreshAuthStatus={loadAuthStatus}
-          onStartCodexLogin={startCodexLogin}
-        />
+        <Suspense fallback={null}>
+          <LazyProviderConfigDialog
+            isAuthLoading={isAuthLoading}
+            isCodexStarting={codexLoginStatus === "starting"}
+            onClose={closeProviderConfigDialog}
+            onLogoutCodex={logoutCodexSession}
+            onRefreshAgentConfig={loadAgentConfig}
+            onRefreshAuthStatus={loadAuthStatus}
+            onStartCodexLogin={startCodexLogin}
+          />
+        </Suspense>
       ) : null}
       {route === "pool" ? (
         <Suspense
@@ -8750,7 +11034,7 @@ export function App() {
             </main>
           }
         >
-          <LazyGalleryPage onDeleted={removeGalleryOutputFromHistory} onReuse={reuseGalleryImage} />
+          <LazyGalleryPage isAssetInUse={isGalleryAssetInUse} onDeleted={removeGalleryOutputFromHistory} onReuse={reuseGalleryImage} />
         </Suspense>
       ) : null}
     </div>

@@ -32,11 +32,15 @@ import {
   type AgentPlannerConversationContext
 } from "./planner.js";
 import { resolveAvailablePlanningSkillLoadout } from "./skill-store.js";
-import { getStoredAssetFile, saveReferenceImageInput } from "../generation/image-generation.js";
+import {
+  getStoredAssetFile,
+  readStoredAssetVisionDataUrl,
+  saveReferenceImageInput
+} from "../generation/image-generation.js";
 
 const OPEN_READY_STATE = 1;
 const AGENT_SOCKET_SERVER_HEARTBEAT_INTERVAL_MS = 10_000;
-const AGENT_ACTIVE_DISCONNECT_GRACE_MS = 2 * 60 * 60 * 1000;
+const AGENT_ACTIVE_DISCONNECT_GRACE_MS = 10 * 60 * 1000;
 const AGENT_IDLE_DISCONNECT_GRACE_MS = 5 * 60 * 1000;
 const AGENT_PENDING_EVENT_LIMIT = 500;
 const CLIENT_MESSAGE_TYPES: readonly AgentClientMessageType[] = [
@@ -106,7 +110,13 @@ export function createAgentWebSocketEvents(connectionId?: string, runId?: string
         restoredContext: hasConversationContext(session.conversationContext),
         timestamp: new Date().toISOString()
       });
-      if (resumeFailedRunId) {
+      const hasPendingTerminalEvent = Boolean(
+        resumeFailedRunId &&
+          session.pendingEvents.some(
+            (event) => event.type === "run_done" && event.runId === resumeFailedRunId
+          )
+      );
+      if (resumeFailedRunId && !hasPendingTerminalEvent) {
         sendSessionError(session, {
           code: "agent_session_expired",
           message: "Agent session expired before the browser could reconnect. Start a new Agent run.",
@@ -120,6 +130,8 @@ export function createAgentWebSocketEvents(connectionId?: string, runId?: string
           timestamp: new Date().toISOString()
         });
       }
+      // Flush after the expiry check so a completed run's queued plan/output/run_done events
+      // are not discarded by an expiry error.
       flushPendingSessionEvents(session);
     },
     onMessage(event, ws) {
@@ -134,9 +146,35 @@ export function createAgentWebSocketEvents(connectionId?: string, runId?: string
   };
 }
 
+export function cancelAgentRunById(
+  runId: string,
+  reason = "client_cancelled"
+): { cancelled: boolean; alreadyCancelled: boolean } {
+  for (const session of sessions.values()) {
+    if (session.activeRun?.id !== runId) {
+      continue;
+    }
+
+    const result = cancelActiveRun(session, reason, runId);
+    sendSessionEvent(session, {
+      type: "run_cancelled",
+      runId: result.runId ?? runId,
+      reason: result.reason,
+      alreadyCancelled: result.alreadyCancelled,
+      timestamp: new Date().toISOString()
+    });
+    return { cancelled: true, alreadyCancelled: result.alreadyCancelled };
+  }
+
+  return { cancelled: false, alreadyCancelled: true };
+}
+
 export function closeAllAgentSessions(reason = "server_shutdown"): void {
   for (const session of sessions.values()) {
     cancelActiveRun(session, reason);
+    if (session.ws) {
+      closeAgentSocket(session.ws, 1001, reason);
+    }
     disposeAgentSession(session);
   }
   sessions.clear();
@@ -184,6 +222,11 @@ function resolveAgentSocketSession(
     const existingSession = sessions.get(connectionId);
     if (existingSession) {
       existingSession.conversationId ??= conversationId;
+      if (runId && existingSession.activeRun?.id !== runId) {
+        // The socket resumed but the run it remembers has already ended (or was replaced).
+        // Without a terminal event the client would stay in "connecting" forever.
+        return { session: existingSession, resumeFailedRunId: runId };
+      }
       return { session: existingSession };
     }
   }
@@ -196,10 +239,23 @@ function resolveAgentSocketSession(
     }
   }
 
+  // A reload or another tab may reconnect without the run token. If this conversation still has
+  // an active run, attach to it instead of creating a second session that can run concurrently.
+  if (conversationId) {
+    const conversationRunSession = [...sessions.values()].find(
+      (session) => session.conversationId === conversationId && session.activeRun !== undefined
+    );
+    if (conversationRunSession) {
+      return { session: conversationRunSession };
+    }
+  }
+
   const session = createAgentSocketSession(conversationId);
   return {
     session,
-    resumeFailedRunId: connectionId && runId ? runId : undefined
+    // A remembered run that no longer exists can never produce a terminal event; report it
+    // regardless of whether the tab also remembered a connection id.
+    resumeFailedRunId: runId
   };
 }
 
@@ -362,7 +418,21 @@ function handleAgentMessage(data: WSMessageReceive, _ws: WSContext, session: Age
 }
 
 function handleAgentWorkMessage(message: AgentClientMessage, session: AgentSocketSession): void {
-  const llmConfig = getUsableAgentLlmConfig();
+  let llmConfig: ReturnType<typeof getUsableAgentLlmConfig>;
+  try {
+    llmConfig = getUsableAgentLlmConfig();
+  } catch (error) {
+    console.error("Agent LLM config lookup failed.", error);
+    sendSessionError(session, {
+      code: "agent_work_unavailable",
+      message: "The Agent could not read its configuration. Try again.",
+      requestId: message.requestId,
+      runId: message.runId,
+      recoverable: true
+    });
+    return;
+  }
+
   if (!llmConfig) {
     sendSessionError(session, {
       code: "missing_agent_config",
@@ -393,7 +463,7 @@ function handleAgentWorkMessage(message: AgentClientMessage, session: AgentSocke
       cancelled: false
     };
     session.activeRun = activeRun;
-    void handleAgentPlanMessage(message, session, activeRun, llmConfig);
+    runAgentWorkHandler(handleAgentPlanMessage(message, session, activeRun, llmConfig), session, activeRun, message.requestId);
     return;
   }
 
@@ -409,11 +479,11 @@ function handleAgentWorkMessage(message: AgentClientMessage, session: AgentSocke
       return;
     }
 
-    const storedPlan = resolveStoredPlanForExecution(session, message);
-    if (!storedPlan) {
+    const resolvedPlan = resolveStoredPlanForExecution(session, message);
+    if (!resolvedPlan.ok) {
       sendSessionError(session, {
-        code: "unknown_agent_plan",
-        message: "The requested Agent plan is not available. Regenerate the plan or execute it from the canvas node payload.",
+        code: resolvedPlan.code,
+        message: resolvedPlan.message,
         requestId: message.requestId,
         runId: message.runId,
         recoverable: true
@@ -428,7 +498,12 @@ function handleAgentWorkMessage(message: AgentClientMessage, session: AgentSocke
       cancelled: false
     };
     session.activeRun = activeRun;
-    void handleAgentPlanExecutionMessage(message, session, activeRun, storedPlan);
+    runAgentWorkHandler(
+      handleAgentPlanExecutionMessage(message, session, activeRun, resolvedPlan.storedPlan),
+      session,
+      activeRun,
+      message.requestId
+    );
     return;
   }
 
@@ -441,12 +516,68 @@ function handleAgentWorkMessage(message: AgentClientMessage, session: AgentSocke
   });
 }
 
+// Handler rejections must never become unhandled promise rejections: log the failure and close
+// the run with error events so the client is not left waiting on a run that already stopped.
+function runAgentWorkHandler(
+  work: Promise<void>,
+  session: AgentSocketSession,
+  activeRun: ActiveAgentRun,
+  requestId: string | undefined
+): void {
+  void work.catch((error: unknown) => {
+    console.error("Agent run handler failed.", error);
+    finishAgentRunAfterUnexpectedError(session, activeRun, requestId);
+  });
+}
+
+function finishAgentRunAfterUnexpectedError(
+  session: AgentSocketSession,
+  activeRun: ActiveAgentRun,
+  requestId: string | undefined
+): void {
+  if (session.activeRun?.id !== activeRun.id) {
+    return;
+  }
+
+  // The handler that owned the run is gone, so stop any request it left in flight.
+  activeRun.controller.abort("agent_run_failed");
+  session.activeRun = undefined;
+  session.conversationContext.pendingOutputsByRun.delete(activeRun.id);
+  scheduleDisconnectedSessionCleanup(session);
+  sendSessionError(session, {
+    code: "agent_run_failed",
+    message: "The Agent run stopped unexpectedly. Try again.",
+    requestId,
+    runId: activeRun.id,
+    recoverable: true
+  });
+  sendSessionEvent(session, {
+    type: "run_done",
+    requestId,
+    runId: activeRun.id,
+    status: "failed",
+    timestamp: new Date().toISOString()
+  });
+}
+
+function refreshConversationContextForSession(session: AgentSocketSession): void {
+  if (!session.conversationId) {
+    return;
+  }
+
+  const snapshot = getAgentConversationContext(session.conversationId);
+  session.conversationContext = conversationContextFromSnapshot(snapshot);
+}
+
 async function handleAgentPlanMessage(
   message: Extract<AgentClientMessage, { type: "user_message" }>,
   session: AgentSocketSession,
   activeRun: ActiveAgentRun,
   llmConfig: NonNullable<ReturnType<typeof getUsableAgentLlmConfig>>
 ): Promise<void> {
+  // Idle tabs can hold a stale in-memory context. Reload before a new plan so the latest
+  // plan/output references from another tab are not dropped.
+  refreshConversationContextForSession(session);
   let result: Awaited<ReturnType<typeof createGenerationPlan>>;
   const rawClientSelectedReferences = Array.isArray(message.selectedReferences)
     ? (message.selectedReferences as AgentSelectedCanvasReference[])
@@ -464,6 +595,11 @@ async function handleAgentPlanMessage(
     );
     return;
   }
+
+  clientSelectedReferences = await prepareSelectedReferencesForPlanning(
+    clientSelectedReferences,
+    llmConfig.supportsVision
+  );
   let effectiveSelectedReferences: AgentSelectedCanvasReference[] = clientSelectedReferences;
   let selectedReferencesForPlanner: unknown = message.selectedReferences ?? [];
   let resolvedConversationReferences: AgentConversationOutputReference[] | undefined;
@@ -545,6 +681,7 @@ async function handleAgentPlanMessage(
   try {
     result = await createGenerationPlan({
       userText: message.text,
+      imageTextMode: message.imageTextMode,
       defaults: message.defaults,
       selectedReferences: selectedReferencesForPlanner,
       conversationContext,
@@ -614,9 +751,6 @@ async function handleAgentPlanMessage(
     error: result.ok ? undefined : result.message
   });
 
-  session.activeRun = undefined;
-  scheduleDisconnectedSessionCleanup(session);
-
   if (!result.ok) {
     if (isAgentUserInputErrorCode(result.code)) {
       session.conversationContext.pendingUserText = message.text;
@@ -637,10 +771,12 @@ async function handleAgentPlanMessage(
       status: "failed",
       timestamp: new Date().toISOString()
     });
+    session.activeRun = undefined;
+    scheduleDisconnectedSessionCleanup(session);
     return;
   }
 
-  session.plans.set(result.plan.id, {
+  storeSessionPlan(session, {
     plan: result.plan,
     selectedReferences: sanitizeSelectedReferencesForStorage(effectiveSelectedReferences)
   });
@@ -666,6 +802,11 @@ async function handleAgentPlanMessage(
     status: "succeeded",
     timestamp: new Date().toISOString()
   });
+
+  // The run stays active until every persistence step and terminal event is done, so a failure
+  // in any of them is still reported through runAgentWorkHandler instead of leaving a stuck run.
+  session.activeRun = undefined;
+  scheduleDisconnectedSessionCleanup(session);
 }
 
 function finishAgentPlanRunWithError(
@@ -748,9 +889,42 @@ function contextResolvedReferenceFromOutput(output: AgentConversationOutputRefer
   };
 }
 
+async function prepareSelectedReferencesForPlanning(
+  references: AgentSelectedCanvasReference[],
+  supportsVision: boolean
+): Promise<AgentSelectedCanvasReference[]> {
+  if (!supportsVision) {
+    // Generation resolves the stored assets by id; the planner is text-only, so do not keep
+    // large base64 payloads in the run context.
+    return references.map(({ dataUrl: _dataUrl, ...reference }) => reference);
+  }
+
+  return Promise.all(
+    references.map(async (reference) => {
+      const dataUrl = await readStoredAssetVisionDataUrl(reference.assetId);
+      if (dataUrl) {
+        return {
+          ...reference,
+          dataUrl,
+          mimeType: "image/jpeg"
+        };
+      }
+
+      // Drop an oversized client-provided payload if its stored preview is unavailable.
+      const { dataUrl: _dataUrl, ...withoutData } = reference;
+      return withoutData;
+    })
+  );
+}
+
 async function persistAgentSelectedReferences(
   references: AgentSelectedCanvasReference[]
 ): Promise<AgentSelectedCanvasReference[]> {
+  const dataBytes = references.reduce((total, reference) => total + (reference.dataUrl?.length ?? 0), 0);
+  if (dataBytes > 24 * 1024 * 1024) {
+    throw new Error("Selected reference image data is too large.");
+  }
+
   return Promise.all(
     references.slice(0, MAX_AGENT_SELECTED_REFERENCES).map(async (reference) => {
       const storedAssetId = storedAssetIdForAgentReference(reference.assetId);
@@ -762,7 +936,9 @@ async function persistAgentSelectedReferences(
       }
 
       if (!reference.dataUrl) {
-        return reference;
+        throw new Error(
+          `Selected reference "${reference.label ?? reference.assetId}" is no longer available on the server.`
+        );
       }
 
       const asset = await saveReferenceImageInput({
@@ -831,6 +1007,17 @@ function agentSelectedReferenceTrace(reference: AgentSelectedCanvasReference): O
   return traceReference;
 }
 
+function storeSessionPlan(session: AgentSocketSession, plan: StoredAgentGenerationPlan): void {
+  session.plans.set(plan.plan.id, plan);
+  while (session.plans.size > 8) {
+    const oldestPlanId = session.plans.keys().next().value;
+    if (oldestPlanId === undefined) {
+      break;
+    }
+    session.plans.delete(oldestPlanId);
+  }
+}
+
 function storeConversationContextForSession(session: AgentSocketSession): void {
   if (!session.conversationId) {
     return;
@@ -890,11 +1077,9 @@ async function handleAgentPlanExecutionMessage(
     return;
   }
 
-  session.activeRun = undefined;
-  scheduleDisconnectedSessionCleanup(session);
   updateConversationContextAfterExecution(session, activeRun.id, result.plan, storedPlan.plan);
   storeConversationContextForSession(session);
-  session.plans.set(result.plan.id, {
+  storeSessionPlan(session, {
     plan: result.plan,
     selectedReferences: storedPlan.selectedReferences
   });
@@ -905,16 +1090,29 @@ async function handleAgentPlanExecutionMessage(
     status: result.status,
     timestamp: new Date().toISOString()
   });
+
+  // The run stays active until every persistence step and terminal event is done, so a failure
+  // in any of them is still reported through runAgentWorkHandler instead of leaving a stuck run.
+  session.activeRun = undefined;
+  scheduleDisconnectedSessionCleanup(session);
 }
 
 function sendAgentExecutionEvent(session: AgentSocketSession, event: AgentServerEvent): void {
   if (event.type === "asset_preview") {
-    rememberAgentExecutionOutput(session, event);
+    // A cancelled run must not collect outputs; nobody will move them into the conversation context.
+    if (isAgentExecutionRunActive(session, event.runId)) {
+      rememberAgentExecutionOutput(session, event);
+    }
   } else if (event.type === "plan_updated") {
     session.conversationContext.previousPlan = event.plan;
   }
 
   sendSessionEvent(session, event);
+}
+
+function isAgentExecutionRunActive(session: AgentSocketSession, runId: string | undefined): boolean {
+  const activeRun = session.activeRun;
+  return runId !== undefined && activeRun !== undefined && activeRun.id === runId && !activeRun.cancelled;
 }
 
 function rememberAgentExecutionOutput(
@@ -1050,8 +1248,12 @@ export function resolveImplicitAgentContextReferences(input: {
   userText: string;
   previousOutputs: AgentConversationOutputReference[];
 }): AgentImplicitContextReferenceResolution {
-  const outputs = input.previousOutputs.filter((output) => output.assetId).slice(0, MAX_AGENT_SELECTED_REFERENCES);
-  if (outputs.length === 0 || !hasFollowUpEditAction(input.userText)) {
+  // Callers pass validated client text, but the resolver is also called directly by smoke checks.
+  const userText = typeof input.userText === "string" ? input.userText : "";
+  const outputs = (Array.isArray(input.previousOutputs) ? input.previousOutputs : [])
+    .filter((output) => output?.assetId)
+    .slice(0, MAX_AGENT_SELECTED_REFERENCES);
+  if (outputs.length === 0) {
     return {
       ok: true,
       selectedReferences: [],
@@ -1059,8 +1261,15 @@ export function resolveImplicitAgentContextReferences(input: {
     };
   }
 
-  const requestedIndexes = extractRequestedOutputIndexes(input.userText);
-  if (requestedIndexes.length > 0) {
+  const text = normalizeAgentContextText(userText);
+  const followUpEdit = hasFollowUpEditAction(text);
+  const explicitTarget = hasExplicitPreviousOutputTarget(text);
+  const numberedEditCue = /\b(?:version|variant|based on|edit of)\b|版本|变体/iu.test(text);
+
+  // A numbered reference only counts in an edit/follow-up context. Bare "#2" hashtags and
+  // "image 1 a cat, image 2 a dog" in a brand-new request are plain copy, not references.
+  const requestedIndexes = extractRequestedOutputIndexes(text);
+  if (requestedIndexes.length > 0 && (followUpEdit || explicitTarget || numberedEditCue)) {
     const outOfRangeIndex = requestedIndexes.find((index) => index < 1 || index > outputs.length);
     if (outOfRangeIndex !== undefined) {
       return {
@@ -1074,15 +1283,30 @@ export function resolveImplicitAgentContextReferences(input: {
     return successfulImplicitResolution(resolvedOutputs);
   }
 
-  if (hasAllPreviousOutputsTarget(input.userText)) {
+  // Phrases such as "\u8ba9\u521a\u521a\u751f\u6210\u7684\u6240\u6709\u56fe..." contain a creation verb but
+  // explicitly point at the previous outputs, so all/last targets must win over that guard.
+  if ((followUpEdit || explicitTarget) && hasAllPreviousOutputsTarget(text)) {
     return successfulImplicitResolution(outputs);
   }
 
-  if (hasLastOutputTarget(input.userText)) {
+  if ((followUpEdit || explicitTarget) && hasLastOutputTarget(text)) {
     return successfulImplicitResolution([outputs[outputs.length - 1]].filter(isDefined));
   }
 
-  if (hasAmbiguousPreviousOutputTarget(input.userText)) {
+  if (!followUpEdit) {
+    return {
+      ok: true,
+      selectedReferences: [],
+      resolvedOutputs: []
+    };
+  }
+
+  // Explicit references survive creation verbs ("generate a new version of the last image").
+  // Bare image nouns such as "image" or "\u56fe" are weak: a request that also creates a new image
+  // ("generate a poster image with a bold title") is a standalone request, not a follow-up edit.
+  const hasExplicitTarget = hasExplicitPreviousOutputTarget(text);
+  const hasWeakTarget = !CREATION_REQUEST_PATTERN.test(text) && WEAK_PREVIOUS_OUTPUT_TARGET_PATTERN.test(text);
+  if (hasExplicitTarget || hasWeakTarget) {
     if (outputs.length === 1) {
       return successfulImplicitResolution(outputs);
     }
@@ -1122,56 +1346,90 @@ function selectedReferencesFromConversationOutputs(outputs: AgentConversationOut
   }));
 }
 
-function hasFollowUpEditAction(userText: string): boolean {
-  return /(?:\u7f16\u8f91|\u4fee\u6539|\u8c03\u6574|\u6539\u6210|\u6539\u4e3a|\u4f18\u5316|\u6da6\u8272|\u91cd\u7ed8|\u4fee\u56fe|\u4fdd\u7559|\u57fa\u4e8e|\u52a0\u5b57|\u52a0\u6587\u5b57|\u914d\u5b57|\u914d\u6587|\u6587\u6848|\u6587\u5b57|\u5b57\u4f53|\u5b57\u53f7|\u6807\u9898|\u5b57\u5e55|\u6392\u7248|\u8d34\u5b57|\u53d8\u5927|\u53d8\u5c0f|\u5927\u4e00\u70b9|\u5c0f\u4e00\u70b9|edit|modify|adjust|retouch|polish|redesign|based on|add text|text|caption|title|typography|copy|font|bigger|smaller|larger|resize)/iu.test(
-    normalizeAgentContextText(userText)
-  );
+// Verbs that only make sense when an existing image is being changed.
+const FOLLOW_UP_EDIT_VERB_PATTERN =
+  /\u7f16\u8f91|\u4fee\u6539|\u8c03\u6574|\u6539\u6210|\u6539\u4e3a|\u4f18\u5316|\u6da6\u8272|\u91cd\u7ed8|\u4fee\u56fe|\u4fdd\u7559|\u57fa\u4e8e|\u52a0\u5b57|\u52a0\u6587\u5b57|\u914d\u5b57|\u914d\u6587|\u8d34\u5b57|\u53d8\u5927|\u53d8\u5c0f|\u5927\u4e00\u70b9|\u5c0f\u4e00\u70b9|\u5927\u4e00\u4e9b|\u5c0f\u4e00\u4e9b|\u8c03\u4eae|\u8c03\u6697|\u53d8\u4eae|\u53d8\u6697|\u53bb\u6389|\u5220\u9664|\u79fb\u9664|\u88c1\u526a|\u65cb\u8f6c|\u7ffb\u8f6c|\u9510\u5316|\u63d0\u4eae|\u8c03\u8272|\u6362\u80cc\u666f|\u53bb\u80cc\u666f|\u6362\u6210|\u6362\u4e3a|\u66ff\u6362|\b(?:edit|modify|adjust|retouch|polish|redesign|rework|resize|recolor|change|update|remove|delete|crop|rotate|flip|sharpen|brighten|darken|lighten|enhance|upscale|bigger|smaller|larger|brighter|darker|lighter|clearer|sharper)\b|\bbased\s+on\b/iu;
+
+// Text edits only count when an edit verb governs the text noun ("replace the title text"),
+// so "a poster with a bold title" or "\u56fe\u4e0a\u52a0\u6807\u9898" stays a standalone request.
+const FOLLOW_UP_TEXT_EDIT_PHRASE_PATTERN =
+  /\b(?:add|change|replace|update|remove|fix)\b(?:\s+[\p{L}'-]+){0,3}\s+(?:texts?|titles?|captions?|copy|fonts?|typography|wording)\b|(?:\u52a0|\u52a0\u4e0a|\u6dfb\u52a0|\u589e\u52a0|\u6362\u6210|\u66ff\u6362|\u4fee\u6539|\u6539\u6210|\u6539\u4e3a|\u66f4\u65b0|\u5220\u9664|\u53bb\u6389|\u79fb\u9664|\u4fee\u6b63|\u8c03\u6574|\u6539|\u5199|\u914d\u4e0a|\u653e\u4e0a)(?:\u4e0a|\u4e00\u4e9b|\u4e00\u884c|\u4e00\u6bb5|\u4e00\u53e5|\u66f4\u5927\u7684|\u66f4\u5c0f\u7684)?(?:\u7684)?(?:\u6587\u5b57|\u6587\u6848|\u6807\u9898|\u5b57\u5e55|\u5b57\u4f53|\u5b57\u53f7|\u6587\u672c|\u53e3\u53f7)/iu;
+
+// Bare text nouns are ambiguous in creation requests ("generate a poster with a bold title"),
+// so they only act as edit actions when the request does not create a new image.
+const FOLLOW_UP_BARE_TEXT_NOUN_PATTERN =
+  /\u6587\u6848|\u6587\u5b57|\u5b57\u4f53|\u5b57\u53f7|\u6807\u9898|\u5b57\u5e55|\u6392\u7248|\b(?:texts?|titles?|captions?|copy|fonts?|typography|wording)\b/iu;
+
+// "\u8bbe\u8ba1\u611f" and "\u753b\u9762" contain a creation verb but are not creation requests.
+const CREATION_REQUEST_PATTERN =
+  /\u751f\u6210|\u521b\u5efa|\u65b0\u5efa|\u5236\u4f5c|\u8bbe\u8ba1(?!\u611f)|\u753b(?![\u753b\u9762\u5e03\u518c\u5bb6\u7b14\u6846\u98ce])|\b(?:generate|create|draw|paint|illustrate|produce|render)\b|\bmake\s+(?:me\s+)?(?:a|an|some|another|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\b|\ba\s+new\b|\bnew\s+(?:image|picture|photo|poster|logo|version|variant|design|illustration)s?\b|\bbrand\s+new\b/iu;
+
+const ALL_PREVIOUS_OUTPUTS_TARGET_PATTERN =
+  /(?:\u6240\u6709|\u5168\u90e8|\u6bcf\u5f20|\u6bcf\u4e00\u5f20|\u6bcf\u4e2a|\u4e0a\u4e00\u8f6e\u8f93\u51fa|\u4e0a\u6b21\u8f93\u51fa|\ball\b|\beach\b|\bevery\b|\bprevious\s+outputs?\b|\blatest\s+outputs?\b|\bgenerated\s+outputs?\b)/iu;
+
+const LAST_PREVIOUS_OUTPUT_TARGET_PATTERN = /(?:\u6700\u540e\u4e00\u5f20\u56fe|\u6700\u540e\u90a3\u4e00\u5f20|\u6700\u540e\u4e00\u5f20|\u6700\u540e\u4e00\u4e2a|\blast\s+(?:image|output|picture|photo|one)\b)/iu;
+
+// References that name a previous output explicitly, even in a request that also creates images.
+const EXPLICIT_PREVIOUS_OUTPUT_TARGET_PATTERN =
+  /\u4e0a\u4e00\u8f6e|\u4e0a\u4e00\u6b21|\u4e0a\u6b21|\u521a\u521a\u751f\u6210\u7684|\u521a\u624d\u751f\u6210\u7684|\u521a\u751f\u6210\u7684|\u4e0a\u4e00\u5f20|\u4e0a\u4e00\u5e45|(?:\u8fd9\u5f20|\u90a3\u5f20|\u8fd9\u4e2a|\u90a3\u4e2a|\u8fd9\u5e45|\u90a3\u5e45)(?:\u7684)?(?:\u56fe|\u56fe\u7247|\u7167\u7247|\u753b\u9762|\u56fe\u50cf|\u6d77\u62a5|\u4f5c\u54c1|\u8f93\u51fa)|\b(?:this|that)\s+(?:image|output|picture|photo|one)\b|\b(?:previous|latest)\s+outputs?\b|\b(?:image|picture|photo|output)\s+(?:i|we)\s+(?:just|recently)\s+generated\b/iu;
+
+// Bare demonstratives ("\u8fd9\u5f20\u6d77\u62a5") can point at the image a creation request describes,
+// so they are treated like weak image nouns.
+const DEICTIC_PREVIOUS_OUTPUT_TARGET_PATTERN = /\u8fd9\u5f20|\u90a3\u5f20|\u8fd9\u4e2a|\u90a3\u4e2a|\u8fd9\u5e45|\u90a3\u5e45/iu;
+
+const WEAK_PREVIOUS_OUTPUT_TARGET_PATTERN = /\u56fe|\u753b\u9762|\b(?:images?|pictures?|photos?|outputs?)\b/iu;
+
+function hasFollowUpEditAction(text: string): boolean {
+  if (FOLLOW_UP_EDIT_VERB_PATTERN.test(text) || FOLLOW_UP_TEXT_EDIT_PHRASE_PATTERN.test(text)) {
+    return true;
+  }
+
+  return !CREATION_REQUEST_PATTERN.test(text) && FOLLOW_UP_BARE_TEXT_NOUN_PATTERN.test(text);
 }
 
-function hasAllPreviousOutputsTarget(userText: string): boolean {
-  return /(?:\u6240\u6709|\u5168\u90e8|\u6bcf\u5f20|\u6bcf\u4e00\u5f20|\u6bcf\u4e2a|\u4e0a\u4e00\u8f6e\u8f93\u51fa|\u4e0a\u6b21\u8f93\u51fa|all|each|every|previous outputs?|latest outputs?|generated outputs?)/iu.test(
-    normalizeAgentContextText(userText)
-  );
+function hasAllPreviousOutputsTarget(text: string): boolean {
+  return ALL_PREVIOUS_OUTPUTS_TARGET_PATTERN.test(text);
 }
 
-function hasLastOutputTarget(userText: string): boolean {
-  return /(?:\u6700\u540e\u4e00?\u5f20|\u6700\u540e\u4e00?\u4e2a|last image|last output|last one)/iu.test(
-    normalizeAgentContextText(userText)
-  );
+function hasLastOutputTarget(text: string): boolean {
+  return LAST_PREVIOUS_OUTPUT_TARGET_PATTERN.test(text);
 }
 
-function hasAmbiguousPreviousOutputTarget(userText: string): boolean {
-  return /(?:\u8fd9\u5f20|\u90a3\u5f20|\u8fd9\u4e2a|\u90a3\u4e2a|\u56fe|\u56fe\u7247|\u753b\u9762|\u521a\u521a|\u521a\u751f\u6210|\u4e0a\u4e00\u8f6e|\u4e0a\u6b21|this image|that image|this one|that one|image|picture|output|previous|latest|generated)/iu.test(
-    normalizeAgentContextText(userText)
-  );
+function hasExplicitPreviousOutputTarget(text: string): boolean {
+  if (EXPLICIT_PREVIOUS_OUTPUT_TARGET_PATTERN.test(text)) {
+    return true;
+  }
+
+  return !CREATION_REQUEST_PATTERN.test(text) && DEICTIC_PREVIOUS_OUTPUT_TARGET_PATTERN.test(text);
 }
 
 function extractRequestedOutputIndexes(userText: string): number[] {
   const text = normalizeAgentContextText(userText);
   const indexes = new Set<number>();
 
-  for (const match of text.matchAll(/(?:\u7b2c|#)\s*(\d{1,2})\s*(?:\u5f20|\u4e2a|\u5e45|\u4efd|image|output|picture)?/giu)) {
+  // "\u7b2c N" must be followed by an output unit so "\u7b2c2\u7248" or "\u7b2c3\u6b65" is not an output reference.
+  for (const match of text.matchAll(/\u7b2c\s*(\d{1,2})\s*(?:\u5f20|\u4e2a|\u5e45|\u4efd)/giu)) {
     const index = Number(match[1]);
-    if (Number.isSafeInteger(index)) {
+    if (Number.isSafeInteger(index) && index > 0) {
       indexes.add(index);
     }
   }
 
-  for (const match of text.matchAll(/(?:image|output|picture)\s*(?:#|number|no\.?)?\s*(\d{1,2})\b/giu)) {
+  for (const match of text.matchAll(/\b(?:image|output|picture)\s*(?:#|number|no\.?)?\s*(\d{1,2})(?!\d)/giu)) {
     const index = Number(match[1]);
-    if (Number.isSafeInteger(index)) {
+    if (Number.isSafeInteger(index) && index > 0) {
       indexes.add(index);
     }
   }
 
   for (const match of text.matchAll(/\b(\d{1,2})(?:st|nd|rd|th)\s+(?:image|output|picture)\b/giu)) {
     const index = Number(match[1]);
-    if (Number.isSafeInteger(index)) {
+    if (Number.isSafeInteger(index) && index > 0) {
       indexes.add(index);
     }
   }
 
-  for (const match of text.matchAll(/\u7b2c\s*([\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u4e24]+)\s*(?:\u5f20|\u4e2a|\u5e45|\u4efd)?/giu)) {
+  for (const match of text.matchAll(/\u7b2c\s*([\u4e00\u4e8c\u4e24\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341]+)\s*(?:\u5f20|\u4e2a|\u5e45|\u4efd)/gu)) {
     const index = chineseOrdinalToNumber(match[1] ?? "");
     if (index !== undefined) {
       indexes.add(index);
@@ -1226,27 +1484,60 @@ function isDefined<T>(value: T | undefined): value is T {
   return value !== undefined;
 }
 
+type StoredPlanResolution =
+  | { ok: true; storedPlan: StoredAgentGenerationPlan }
+  | { ok: false; code: "invalid_agent_plan" | "unknown_agent_plan"; message: string };
+
 function resolveStoredPlanForExecution(
   session: AgentSocketSession,
   message: Extract<AgentClientMessage, { type: "execute_plan" | "retry_failed" }>
-): StoredAgentGenerationPlan | undefined {
-  const messagePlan = isExecutableGenerationPlan(message.plan) && message.plan.id === message.planId ? message.plan : undefined;
-  const storedPlan = session.plans.get(message.planId);
-  const selectedReferences =
-    message.selectedReferences ?? storedPlan?.selectedReferences ?? (messagePlan ? selectedReferencesFromPlan(messagePlan) : undefined);
+): StoredPlanResolution {
+  const suppliedPlan = message.plan;
+  if (suppliedPlan !== undefined && (!isExecutableGenerationPlan(suppliedPlan) || suppliedPlan.id !== message.planId)) {
+    return {
+      ok: false,
+      code: "invalid_agent_plan",
+      message: "The supplied Agent plan is not valid for execution. Regenerate the plan, then run it again."
+    };
+  }
 
-  if (!messagePlan) {
-    return storedPlan
-      ? {
-          ...storedPlan,
-          selectedReferences: selectedReferences ?? storedPlan.selectedReferences
-        }
-      : undefined;
+  const messagePlan = suppliedPlan;
+  const storedPlan = session.plans.get(message.planId);
+
+  // A plan from this session was produced by the planner, but it is re-validated before any
+  // provider call so a corrupted or edited plan can never reach the executor.
+  if (storedPlan && !isExecutableGenerationPlan(storedPlan.plan)) {
+    return {
+      ok: false,
+      code: "invalid_agent_plan",
+      message: "The stored Agent plan is not valid for execution. Regenerate the plan, then run it again."
+    };
+  }
+
+  if (messagePlan) {
+    return {
+      ok: true,
+      storedPlan: {
+        plan: messagePlan,
+        selectedReferences: message.selectedReferences ?? storedPlan?.selectedReferences ?? selectedReferencesFromPlan(messagePlan)
+      }
+    };
+  }
+
+  if (!storedPlan) {
+    return {
+      ok: false,
+      code: "unknown_agent_plan",
+      message: "The requested Agent plan is not available. Regenerate the plan or execute it from the canvas node payload."
+    };
   }
 
   return {
-    plan: messagePlan,
-    selectedReferences: selectedReferences ?? selectedReferencesFromPlan(messagePlan)
+    ok: true,
+    storedPlan: {
+      ...storedPlan,
+      selectedReferences: message.selectedReferences ?? storedPlan.selectedReferences
+    }
   };
 }
 
@@ -1288,6 +1579,10 @@ function cancelActiveRun(
     activeRun.controller.abort(reason);
   }
   session.activeRun = undefined;
+  session.conversationContext.pendingOutputsByRun.delete(activeRun.id);
+
+  // The run no longer needs the two-hour active-run grace, so re-evaluate the cleanup timer.
+  scheduleDisconnectedSessionCleanup(session);
 
   return {
     runId: activeRun.id,
@@ -1340,10 +1635,42 @@ function parseAgentClientMessage(data: WSMessageReceive): ParsedMessage | Messag
     };
   }
 
+  if (value.imageTextMode !== undefined && value.imageTextMode !== "layout" && value.imageTextMode !== "render") {
+    return {
+      ok: false,
+      code: "invalid_agent_message",
+      message: 'Agent WebSocket imageTextMode must be "layout" or "render" when provided.'
+    };
+  }
+
+  if (value.type === "user_message" && (typeof value.text !== "string" || !value.text.trim())) {
+    return {
+      ok: false,
+      code: "invalid_agent_message",
+      message: "Agent WebSocket user_message requires a non-empty text string."
+    };
+  }
+
+  if (
+    (value.type === "user_message" || value.type === "execute_plan" || value.type === "retry_failed") &&
+    value.selectedReferences !== undefined &&
+    !isValidSelectedReferences(value.selectedReferences)
+  ) {
+    return {
+      ok: false,
+      code: "invalid_agent_message",
+      message: "Agent WebSocket selectedReferences must be an array of objects with a string assetId."
+    };
+  }
+
   return {
     ok: true,
     value: value as unknown as AgentClientMessage
   };
+}
+
+function isValidSelectedReferences(value: unknown): boolean {
+  return Array.isArray(value) && value.every((reference) => isRecord(reference) && typeof reference.assetId === "string");
 }
 
 function sendSessionError(
@@ -1378,6 +1705,14 @@ function sendSessionEvent(session: AgentSocketSession, event: AgentServerEvent):
     detachAgentSocket(session, ws, "socket_send_failed");
   }
 
+  if (event.type === "plan_updated" && event.plan?.id) {
+    const existingIndex = session.pendingEvents.findIndex(
+      (pending) => pending.type === "plan_updated" && pending.plan?.id === event.plan.id
+    );
+    if (existingIndex >= 0) {
+      session.pendingEvents.splice(existingIndex, 1);
+    }
+  }
   session.pendingEvents.push(event);
   if (session.pendingEvents.length > AGENT_PENDING_EVENT_LIMIT) {
     session.pendingEvents.splice(0, session.pendingEvents.length - AGENT_PENDING_EVENT_LIMIT);

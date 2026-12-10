@@ -26,7 +26,7 @@ export function registerAgentSkillRoutes(app: Hono): void {
   app.post("/api/agent-skills", async (c) => {
     const payload = await readJson(c.req.raw);
     if (!payload.ok) {
-      return c.json(payload.error, 400);
+      return c.json(payload.error, payload.status ?? 400);
     }
 
     try {
@@ -39,7 +39,7 @@ export function registerAgentSkillRoutes(app: Hono): void {
   app.put("/api/agent-skills/:id", async (c) => {
     const payload = await readJson(c.req.raw);
     if (!payload.ok) {
-      return c.json(payload.error, 400);
+      return c.json(payload.error, payload.status ?? 400);
     }
 
     try {

@@ -16,7 +16,7 @@ import {
   updatePromptFavorite,
   updatePromptFavoriteGroup
 } from "../../domain/prompt-favorites/prompt-favorites.js";
-import { errorResponse } from "../http/errors.js";
+import { errorResponse, type ErrorResponseBody } from "../http/errors.js";
 import { readJson } from "../http/json.js";
 
 export function registerPromptFavoriteRoutes(app: Hono): void {
@@ -25,11 +25,16 @@ export function registerPromptFavoriteRoutes(app: Hono): void {
   app.post("/api/prompt-favorites", async (c) => {
     const payload = await readJson(c.req.raw);
     if (!payload.ok) {
-      return c.json(payload.error, 400);
+      return c.json(payload.error, payload.status ?? 400);
+    }
+
+    const input = parseCreateFavoriteInput(payload.value);
+    if (!input.ok) {
+      return c.json(input.error, 400);
     }
 
     try {
-      return c.json({ favorite: await createPromptFavorite(payload.value as CreatePromptFavoriteRequest) }, 201);
+      return c.json({ favorite: await createPromptFavorite(input.value) }, 201);
     } catch (error) {
       return promptFavoriteErrorJson(error);
     }
@@ -38,11 +43,16 @@ export function registerPromptFavoriteRoutes(app: Hono): void {
   app.patch("/api/prompt-favorites/:id", async (c) => {
     const payload = await readJson(c.req.raw);
     if (!payload.ok) {
-      return c.json(payload.error, 400);
+      return c.json(payload.error, payload.status ?? 400);
+    }
+
+    const input = parseUpdateFavoriteInput(payload.value);
+    if (!input.ok) {
+      return c.json(input.error, 400);
     }
 
     try {
-      return c.json({ favorite: updatePromptFavorite(c.req.param("id"), payload.value as UpdatePromptFavoriteRequest) });
+      return c.json({ favorite: updatePromptFavorite(c.req.param("id"), input.value) });
     } catch (error) {
       return promptFavoriteErrorJson(error);
     }
@@ -68,11 +78,16 @@ export function registerPromptFavoriteRoutes(app: Hono): void {
   app.post("/api/prompt-favorite-groups", async (c) => {
     const payload = await readJson(c.req.raw);
     if (!payload.ok) {
-      return c.json(payload.error, 400);
+      return c.json(payload.error, payload.status ?? 400);
+    }
+
+    const input = parseGroupInput(payload.value, "invalid_prompt_favorite_group");
+    if (!input.ok) {
+      return c.json(input.error, 400);
     }
 
     try {
-      return c.json({ group: createPromptFavoriteGroup(payload.value as CreatePromptFavoriteGroupRequest) }, 201);
+      return c.json({ group: createPromptFavoriteGroup(input.value) }, 201);
     } catch (error) {
       return promptFavoriteErrorJson(error);
     }
@@ -81,11 +96,16 @@ export function registerPromptFavoriteRoutes(app: Hono): void {
   app.patch("/api/prompt-favorite-groups/:id", async (c) => {
     const payload = await readJson(c.req.raw);
     if (!payload.ok) {
-      return c.json(payload.error, 400);
+      return c.json(payload.error, payload.status ?? 400);
+    }
+
+    const input = parseGroupInput(payload.value, "invalid_prompt_favorite_group");
+    if (!input.ok) {
+      return c.json(input.error, 400);
     }
 
     try {
-      return c.json({ group: updatePromptFavoriteGroup(c.req.param("id"), payload.value as UpdatePromptFavoriteGroupRequest) });
+      return c.json({ group: updatePromptFavoriteGroup(c.req.param("id"), input.value) });
     } catch (error) {
       return promptFavoriteErrorJson(error);
     }
@@ -99,6 +119,78 @@ export function registerPromptFavoriteRoutes(app: Hono): void {
       return promptFavoriteErrorJson(error);
     }
   });
+}
+
+type ParseInputResult<T> = {
+  ok: true;
+  value: T;
+} | {
+  ok: false;
+  error: ErrorResponseBody;
+};
+
+function parseCreateFavoriteInput(input: unknown): ParseInputResult<CreatePromptFavoriteRequest> {
+  if (!isRecord(input) || !isNonEmptyString(input.promptPoolItemId)) {
+    return {
+      ok: false,
+      error: errorResponse("invalid_prompt_favorite", "Prompt pool item id must be a non-empty string.")
+    };
+  }
+
+  if (input.groupId !== undefined && !isNonEmptyString(input.groupId)) {
+    return {
+      ok: false,
+      error: errorResponse("invalid_prompt_favorite", "Prompt favorite group id must be a non-empty string.")
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      promptPoolItemId: input.promptPoolItemId,
+      groupId: input.groupId
+    }
+  };
+}
+
+function parseUpdateFavoriteInput(input: unknown): ParseInputResult<UpdatePromptFavoriteRequest> {
+  if (!isRecord(input) || !isNonEmptyString(input.groupId)) {
+    return {
+      ok: false,
+      error: errorResponse("invalid_prompt_favorite", "Prompt favorite group id must be a non-empty string.")
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      groupId: input.groupId
+    }
+  };
+}
+
+function parseGroupInput(input: unknown, code: "invalid_prompt_favorite_group"): ParseInputResult<{ name: string }> {
+  if (!isRecord(input) || !isNonEmptyString(input.name)) {
+    return {
+      ok: false,
+      error: errorResponse(code, "Prompt favorite group name must be a non-empty string.")
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      name: input.name
+    }
+  };
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function promptFavoriteErrorJson(error: unknown): Response {

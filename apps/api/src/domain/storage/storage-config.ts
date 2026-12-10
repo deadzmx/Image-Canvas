@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import type { CloudStorageProvider, SaveStorageConfigRequest, S3EndpointMode, StorageConfigResponse, StorageTestResult } from "../contracts.js";
 import { db } from "../../infrastructure/database.js";
 import {
+  CLOUD_STORAGE_CLEANUP_TIMEOUT_MS,
   CosAssetStorageAdapter,
   normalizeKeyPrefix,
   S3CompatibleAssetStorageAdapter,
@@ -83,11 +84,7 @@ export async function saveStorageConfig(input: SaveStorageConfigRequest): Promis
   const existing = getStorageConfigRow(provider);
   const parsed = provider === "cos" ? resolveCosConfigForSave(input, existing) : resolveS3ConfigForSave(input, existing);
 
-  if (provider === "cos") {
-    await new CosAssetStorageAdapter(parsed as CosStorageAdapterConfig).testConfig();
-  } else {
-    await new S3CompatibleAssetStorageAdapter(parsed as S3StorageAdapterConfig).testConfig();
-  }
+  await testStorageAdapter(provider, parsed);
 
   upsertStorageConfig({
     ...rowForParsedConfig(provider, parsed, existing, now),
@@ -102,7 +99,7 @@ export async function testStorageConfig(input: SaveStorageConfigRequest): Promis
   try {
     if (input.provider === "cos") {
       const parsed = resolveCosConfigForSave(input, getStorageConfigRow("cos"));
-      await new CosAssetStorageAdapter(parsed).testConfig();
+      await testStorageAdapter("cos", parsed);
       return {
         ok: true,
         message: "COS configuration is available."
@@ -111,7 +108,7 @@ export async function testStorageConfig(input: SaveStorageConfigRequest): Promis
 
     if (input.provider === "s3") {
       const parsed = resolveS3ConfigForSave(input, getStorageConfigRow("s3"));
-      await new S3CompatibleAssetStorageAdapter(parsed).testConfig();
+      await testStorageAdapter("s3", parsed);
       return {
         ok: true,
         message: "S3-compatible storage configuration is available."
@@ -124,6 +121,21 @@ export async function testStorageConfig(input: SaveStorageConfigRequest): Promis
       ok: false,
       message: storageErrorMessage(error)
     };
+  }
+}
+
+async function testStorageAdapter(
+  provider: CloudStorageProvider,
+  config: CosStorageAdapterConfig | ResolvedS3StorageAdapterConfig
+): Promise<void> {
+  const adapter =
+    provider === "cos"
+      ? new CosAssetStorageAdapter(config as CosStorageAdapterConfig, { timeoutMs: CLOUD_STORAGE_CLEANUP_TIMEOUT_MS })
+      : new S3CompatibleAssetStorageAdapter(config as S3StorageAdapterConfig, { timeoutMs: CLOUD_STORAGE_CLEANUP_TIMEOUT_MS });
+  try {
+    await adapter.testConfig();
+  } finally {
+    adapter.destroy();
   }
 }
 

@@ -58,6 +58,11 @@ interface DialogMessage {
 
 const SKILL_MARKDOWN_FILE = "SKILL.md";
 
+function comparableSkillForm(form: AgentSkillFormState): Omit<AgentSkillFormState, "selectedFilePath"> {
+  const { selectedFilePath: _selectedFilePath, ...rest } = form;
+  return rest;
+}
+
 export function AgentSkillDialog({ onClose }: AgentSkillDialogProps) {
   const { locale, t } = useI18n();
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -71,6 +76,9 @@ export function AgentSkillDialog({ onClose }: AgentSkillDialogProps) {
   const [isDetailLoading, setIsDetailLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
+  const listRequestRef = useRef(0);
+  const detailRequestRef = useRef(0);
+  const didInitialLoadRef = useRef(false);
 
   const selectedFile = useMemo(
     () => form.files.find((file) => file.path === form.selectedFilePath) ?? form.files[0],
@@ -78,55 +86,79 @@ export function AgentSkillDialog({ onClose }: AgentSkillDialogProps) {
   );
 
   const loadSkill = useCallback(
-    async (id: string) => {
+    async (id: string, options: { preserveMessage?: boolean } = {}) => {
+      const requestId = ++detailRequestRef.current;
       setIsDetailLoading(true);
-      setMessage(null);
+      // Mutations refresh the list after their success toast, so they ask to keep the current message.
+      if (!options.preserveMessage) {
+        setMessage(null);
+      }
       try {
         const detail = await fetchAgentSkillDetail(id, locale, t);
+        if (requestId !== detailRequestRef.current) {
+          return;
+        }
         setSelectedSkillId(detail.id);
         setSelectedSkill(detail);
         setForm(formFromSkill(detail));
         setMode("detail");
       } catch (error) {
-        setMessage({ tone: "error", text: errorToText(error, t("agentSkillsLoadFailed")) });
+        if (requestId === detailRequestRef.current) {
+          setMessage({ tone: "error", text: errorToText(error, t("agentSkillsLoadFailed")) });
+        }
       } finally {
-        setIsDetailLoading(false);
+        if (requestId === detailRequestRef.current) {
+          setIsDetailLoading(false);
+        }
       }
     },
     [locale, t]
   );
 
   const refreshSkills = useCallback(
-    async (preferredSkillId?: string) => {
+    async (preferredSkillId?: string, options: { preserveMessage?: boolean } = {}) => {
+      const requestId = ++listRequestRef.current;
       setIsLoading(true);
       try {
         const nextSkills = await fetchAgentSkillList(locale, t);
+        if (requestId !== listRequestRef.current) {
+          return;
+        }
         setSkills(nextSkills);
         const nextSelectedId = preferredSkillId ?? selectedSkillId ?? nextSkills[0]?.id ?? null;
         if (nextSelectedId) {
-          await loadSkill(nextSelectedId);
+          await loadSkill(nextSelectedId, options);
         } else {
           setSelectedSkillId(null);
           setSelectedSkill(null);
           setForm(emptyFormState());
         }
       } catch (error) {
-        setMessage({ tone: "error", text: errorToText(error, t("agentSkillsLoadFailed")) });
+        if (requestId === listRequestRef.current) {
+          setMessage({ tone: "error", text: errorToText(error, t("agentSkillsLoadFailed")) });
+        }
       } finally {
-        setIsLoading(false);
+        if (requestId === listRequestRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     [loadSkill, locale, selectedSkillId, t]
   );
 
   useEffect(() => {
+    if (didInitialLoadRef.current) {
+      return;
+    }
+    didInitialLoadRef.current = true;
     let isActive = true;
 
     async function loadInitialSkills(): Promise<void> {
+      const requestId = ++listRequestRef.current;
       setIsLoading(true);
       try {
         const nextSkills = await fetchAgentSkillList(locale, t);
-        if (!isActive) {
+        if (!isActive || requestId !== listRequestRef.current) {
           return;
         }
         setSkills(nextSkills);
@@ -138,8 +170,9 @@ export function AgentSkillDialog({ onClose }: AgentSkillDialogProps) {
           return;
         }
 
+        const detailRequestId = ++detailRequestRef.current;
         const detail = await fetchAgentSkillDetail(firstSkillId, locale, t);
-        if (!isActive) {
+        if (!isActive || requestId !== listRequestRef.current || detailRequestId !== detailRequestRef.current) {
           return;
         }
         setSelectedSkillId(detail.id);
@@ -162,13 +195,27 @@ export function AgentSkillDialog({ onClose }: AgentSkillDialogProps) {
     };
   }, [locale, t]);
 
+  const confirmDiscardSkillDraft = useCallback((): boolean => {
+    const baseline = mode === "create" ? createFormState() : selectedSkill ? formFromSkill(selectedSkill) : undefined;
+    const comparableForm = comparableSkillForm(form);
+    if (!baseline || JSON.stringify(comparableForm) === JSON.stringify(comparableSkillForm(baseline))) {
+      return true;
+    }
+    return window.confirm(t("agentSkillsDiscardDraft"));
+  }, [form, mode, selectedSkill, t]);
+
   const startCreate = useCallback(() => {
+    if (!confirmDiscardSkillDraft()) {
+      return;
+    }
+    listRequestRef.current += 1;
+    detailRequestRef.current += 1;
     setMode("create");
     setSelectedSkillId(null);
     setSelectedSkill(null);
     setMessage(null);
     setForm(createFormState());
-  }, []);
+  }, [confirmDiscardSkillDraft]);
 
   const saveSkill = useCallback(async () => {
     setIsSaving(true);
@@ -192,7 +239,7 @@ export function AgentSkillDialog({ onClose }: AgentSkillDialogProps) {
       setForm(formFromSkill(payload.skill));
       setMode("detail");
       setMessage({ tone: "success", text: t(mode === "create" ? "agentSkillsCreated" : "agentSkillsSaved") });
-      await refreshSkills(payload.skill.id);
+      await refreshSkills(payload.skill.id, { preserveMessage: true });
     } catch (error) {
       setMessage({ tone: "error", text: errorToText(error, t("agentSkillsSaveFailed")) });
     } finally {
@@ -204,6 +251,9 @@ export function AgentSkillDialog({ onClose }: AgentSkillDialogProps) {
     async (skill: AgentSkillSummary) => {
       if (skill.required) {
         setMessage({ tone: "error", text: t("agentSkillsCoreLocked") });
+        return;
+      }
+      if (!confirmDiscardSkillDraft()) {
         return;
       }
 
@@ -225,17 +275,20 @@ export function AgentSkillDialog({ onClose }: AgentSkillDialogProps) {
 
         const payload = (await response.json()) as SaveAgentSkillResponse;
         setMessage({ tone: "success", text: payload.skill.enabled ? t("agentSkillsEnabledToast") : t("agentSkillsDisabledToast") });
-        await refreshSkills(payload.skill.id);
+        await refreshSkills(payload.skill.id, { preserveMessage: true });
       } catch (error) {
         setMessage({ tone: "error", text: errorToText(error, t("agentSkillsSaveFailed")) });
       }
     },
-    [locale, refreshSkills, t]
+    [confirmDiscardSkillDraft, locale, refreshSkills, t]
   );
 
   const importSkill = useCallback(
     async (file: File | undefined) => {
       if (!file) {
+        return;
+      }
+      if (!confirmDiscardSkillDraft()) {
         return;
       }
 
@@ -254,7 +307,7 @@ export function AgentSkillDialog({ onClose }: AgentSkillDialogProps) {
 
         const payload = (await response.json()) as ImportAgentSkillResponse;
         setMessage({ tone: "success", text: t("agentSkillsImportDone") });
-        await refreshSkills(payload.skill.id);
+        await refreshSkills(payload.skill.id, { preserveMessage: true });
       } catch (error) {
         setMessage({ tone: "error", text: errorToText(error, t("agentSkillsImportFailed")) });
       } finally {
@@ -291,7 +344,7 @@ export function AgentSkillDialog({ onClose }: AgentSkillDialogProps) {
 
       const payload = (await response.json()) as SaveAgentSkillResponse;
       setMessage({ tone: "success", text: t("agentSkillsResetDone") });
-      await refreshSkills(payload.skill.id);
+      await refreshSkills(payload.skill.id, { preserveMessage: true });
     } catch (error) {
       setMessage({ tone: "error", text: errorToText(error, t("agentSkillsSaveFailed")) });
     } finally {
@@ -395,7 +448,15 @@ export function AgentSkillDialog({ onClose }: AgentSkillDialogProps) {
               ) : null}
               {skills.map((skill) => (
                 <article className="agent-skill-row" data-selected={selectedSkillId === skill.id} key={skill.id}>
-                  <button className="agent-skill-row__select" type="button" onClick={() => void loadSkill(skill.id)}>
+                  <button
+                    className="agent-skill-row__select"
+                    type="button"
+                    onClick={() => {
+                      if (confirmDiscardSkillDraft()) {
+                        void loadSkill(skill.id);
+                      }
+                    }}
+                  >
                     <span className="agent-skill-row__name">{skill.name}</span>
                     <span className="agent-skill-row__meta">
                       {skill.builtIn ? t("agentSkillsBuiltin") : t("agentSkillsUser")} · {triggerStatusLabel(skill, t)}

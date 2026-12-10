@@ -56,7 +56,25 @@ function parseSqliteLockingMode(value: string | undefined): SqliteLockingMode {
   return sqliteLockingModes.includes(normalized as SqliteLockingMode) ? (normalized as SqliteLockingMode) : "NORMAL";
 }
 
-const dataDir = resolveFromRepo(process.env.DATA_DIR ?? "./data");
+const dataDir = resolveFromRepo(optionalEnvPath(process.env.DATA_DIR) ?? "./data");
+
+// Node clamps timer delays above 2^31-1 ms down to 1 ms, which turns an oversized timeout into
+// an immediate one. Every configurable request timeout is bounded by this value.
+export const MAX_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+
+export function isValidTimeoutMs(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= MAX_TIMEOUT_MS;
+}
+
+/** Parses a timeout from an environment variable; invalid values use the fallback and oversized values are clamped. */
+export function parseEnvTimeoutMs(value: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt(value?.trim() ?? "", 10);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    return fallback;
+  }
+
+  return Math.min(parsed, MAX_TIMEOUT_MS);
+}
 
 export const runtimePaths = {
   repoRoot,
@@ -71,7 +89,7 @@ export const runtimePaths = {
 };
 
 export const serverConfig = {
-  host: process.env.HOST ?? "127.0.0.1",
+  host: optionalEnvPath(process.env.HOST) ?? "127.0.0.1",
   port: parsePort(process.env.PORT)
 };
 

@@ -23,6 +23,7 @@ import { createConfiguredImageProvider } from "../providers/image-provider-selec
 import type { ImageProvider, ImageProviderInput } from "../../infrastructure/providers/image-provider.js";
 
 export const AGENT_EXECUTION_TOOL_ALLOWLIST = ["generate_canvas_image_job"] as const;
+const AGENT_JOB_CONCURRENCY = 2;
 
 export interface StoredAgentGenerationPlan {
   plan: GenerationPlan;
@@ -42,7 +43,7 @@ export interface AgentPlanExecutionInput extends StoredAgentGenerationPlan {
 }
 
 export interface AgentPlanExecutionResult {
-  status: "succeeded" | "failed" | "cancelled";
+  status: "succeeded" | "partial" | "failed" | "cancelled";
   plan: GenerationPlan;
 }
 
@@ -52,34 +53,97 @@ interface ResolvedJobReferences {
 }
 
 export function isExecutableGenerationPlan(value: unknown): value is GenerationPlan {
+  return executableGenerationPlanIssue(value) === undefined;
+}
+
+// Returns a user-safe reason when a plan must not reach the executor, or undefined when it is valid.
+// Plans arrive from the browser, so job identity, dependency edges, and generated-output
+// references are all resolved against the plan itself before any provider call.
+export function executableGenerationPlanIssue(value: unknown): string | undefined {
   if (!isRecord(value)) {
-    return false;
+    return "Agent plan must be an object.";
   }
 
-  const jobs = Array.isArray(value.jobs) ? value.jobs : [];
-  const edges = Array.isArray(value.edges) ? value.edges : [];
+  if (
+    value.schemaVersion !== 1 ||
+    !isNonEmptyString(value.id) ||
+    typeof value.title !== "string" ||
+    !isPlanStatus(value.status) ||
+    !isRecord(value.defaults) ||
+    !isImageSize(value.defaults.size) ||
+    !isQuality(value.defaults.quality) ||
+    !isOutputFormat(value.defaults.outputFormat) ||
+    !Array.isArray(value.jobs) ||
+    !Array.isArray(value.edges) ||
+    value.createdBy !== "agent" ||
+    typeof value.createdAt !== "string" ||
+    typeof value.updatedAt !== "string"
+  ) {
+    return "Agent plan has an invalid top-level shape.";
+  }
 
-  return (
-    value.schemaVersion === 1 &&
-    typeof value.id === "string" &&
-    typeof value.title === "string" &&
-    isPlanStatus(value.status) &&
-    isRecord(value.defaults) &&
-    isImageSize(value.defaults.size) &&
-    isQuality(value.defaults.quality) &&
-    isOutputFormat(value.defaults.outputFormat) &&
-    Array.isArray(value.jobs) &&
-    jobs.every(isExecutableGenerationJob) &&
-    Array.isArray(value.edges) &&
-    edges.every(isDependencyEdge) &&
-    executionPlanWithinBounds(jobs as GenerationJob[], edges as Array<{ fromJobId: string; toJobId: string }>) &&
-    value.createdBy === "agent" &&
-    typeof value.createdAt === "string" &&
-    typeof value.updatedAt === "string"
-  );
+  const jobs = value.jobs;
+  if (jobs.length === 0) {
+    return "Agent plan must include at least one job.";
+  }
+
+  for (const job of jobs) {
+    if (!isExecutableGenerationJob(job)) {
+      return "Agent plan includes an invalid job.";
+    }
+  }
+
+  for (const edge of value.edges) {
+    if (!isDependencyEdge(edge)) {
+      return "Agent plan includes an invalid dependency edge.";
+    }
+  }
+
+  const typedJobs = jobs as GenerationJob[];
+  const typedEdges = value.edges as GenerationPlan["edges"];
+  const jobIds = new Set<string>();
+  for (const job of typedJobs) {
+    if (jobIds.has(job.id)) {
+      return "Agent plan includes duplicate job ids.";
+    }
+    jobIds.add(job.id);
+  }
+
+  for (const edge of typedEdges) {
+    if (!jobIds.has(edge.fromJobId) || !jobIds.has(edge.toJobId)) {
+      return "Agent plan includes a dependency edge that references an unknown job.";
+    }
+  }
+
+  for (const job of typedJobs) {
+    for (const reference of job.references) {
+      if (reference.kind !== "generated_output") {
+        continue;
+      }
+
+      if (!reference.jobId || !jobIds.has(reference.jobId)) {
+        return "Agent plan includes a generated-output reference to an unknown job.";
+      }
+
+      if (reference.jobId === job.id) {
+        return "Agent plan includes a job that depends on its own output.";
+      }
+    }
+  }
+
+  if (!executionPlanWithinBounds(typedJobs, typedEdges)) {
+    return "Agent plan exceeds the execution limits.";
+  }
+
+  return undefined;
 }
 
 export async function executeGenerationPlan(input: AgentPlanExecutionInput): Promise<AgentPlanExecutionResult> {
+  // Plans must be validated before execution, even when the caller already checked the plan.
+  if (!isExecutableGenerationPlan(input.plan)) {
+    throw new Error("Agent plan is not valid for execution.");
+  }
+
   const plan = preparePlanForExecution(input.plan, input.mode);
   emitPlanUpdated(input, plan);
 
@@ -112,36 +176,21 @@ export async function executeGenerationPlan(input: AgentPlanExecutionInput): Pro
 
     const runnableJobs = plan.jobs.filter((job) => job.status === "queued" && dependenciesSucceeded(plan, job.id));
     if (runnableJobs.length === 0) {
-      const queuedJobs = plan.jobs.filter((job) => job.status === "queued");
-      if (queuedJobs.length === 0) {
-        break;
+      if (blockQueuedJobsWithUnsatisfiedDependencies(plan, input) > 0) {
+        plan.updatedAt = new Date().toISOString();
+        emitPlanUpdated(input, plan);
       }
-
-      for (const job of queuedJobs) {
-        if (dependencyFailed(plan, job.id)) {
-          const reason = "Blocked because an upstream Agent job failed or was cancelled.";
-          job.status = "blocked";
-          job.error = reason;
-          job.outputs = [];
-          emitJobBlocked(input, plan, job.id, reason);
-        }
-      }
-
-      plan.updatedAt = new Date().toISOString();
-      emitPlanUpdated(input, plan);
       break;
     }
 
-    await Promise.all(
-      runnableJobs.map((job) =>
-        executeGenerationJob({
-          ...input,
-          plan,
-          job,
-          provider,
-          selectedReferencesByKey
-        })
-      )
+    await runAgentJobsWithConcurrency(runnableJobs, AGENT_JOB_CONCURRENCY, (job) =>
+      executeGenerationJob({
+        ...input,
+        plan,
+        job,
+        provider,
+        selectedReferencesByKey
+      })
     );
   }
 
@@ -152,11 +201,14 @@ export async function executeGenerationPlan(input: AgentPlanExecutionInput): Pro
   }
 
   plan.status = resolvePlanStatus(plan);
+  if (plan.status === "succeeded" && plan.jobs.some((job) => job.error)) {
+    plan.status = "partial";
+  }
   plan.updatedAt = new Date().toISOString();
   emitPlanUpdated(input, plan);
 
   return {
-    status: plan.status === "succeeded" ? "succeeded" : "failed",
+    status: plan.status === "succeeded" ? "succeeded" : plan.status === "partial" ? "partial" : "failed",
     plan
   };
 }
@@ -167,11 +219,19 @@ function preparePlanForExecution(plan: GenerationPlan, mode: AgentPlanExecutionM
   nextPlan.status = "running";
   nextPlan.updatedAt = now;
   nextPlan.jobs = nextPlan.jobs.map((job) => {
+    const successfulOutputs = job.outputs.filter((output) => output.status === "succeeded" && output.asset);
     const shouldKeepSuccessfulJob =
-      mode === "retry_failed" && job.status === "succeeded" && job.outputs.some((output) => output.status === "succeeded" && output.asset);
+      mode === "retry_failed" && job.status === "succeeded" && successfulOutputs.length > 0;
 
     if (shouldKeepSuccessfulJob) {
-      return job;
+      // A partially successful job keeps its good outputs and retries only the missing slots.
+      if (successfulOutputs.length < job.count) {
+        return {
+          ...job,
+          status: "queued"
+        };
+      }
+      return job.error ? { ...job, error: undefined } : job;
     }
 
     return {
@@ -184,6 +244,23 @@ function preparePlanForExecution(plan: GenerationPlan, mode: AgentPlanExecutionM
   return nextPlan;
 }
 
+async function runAgentJobsWithConcurrency<T>(
+  jobs: T[],
+  concurrency: number,
+  run: (job: T) => Promise<void>
+): Promise<void> {
+  let nextIndex = 0;
+  async function worker(): Promise<void> {
+    while (nextIndex < jobs.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      await run(jobs[index]);
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, () => worker()));
+}
+
 async function executeGenerationJob(input: AgentPlanExecutionInput & {
   plan: GenerationPlan;
   job: GenerationJob;
@@ -194,12 +271,24 @@ async function executeGenerationJob(input: AgentPlanExecutionInput & {
     return;
   }
 
+  const existingSuccessfulOutputs = input.job.outputs.filter(
+    (output) => output.status === "succeeded" && output.asset
+  );
+  const remainingOutputCount = Math.max(0, input.job.count - existingSuccessfulOutputs.length);
   input.job.status = "running";
   input.job.error = undefined;
-  input.job.outputs = [];
+  input.job.outputs = existingSuccessfulOutputs;
   input.plan.updatedAt = new Date().toISOString();
   emitJobStarted(input, input.plan, input.job.id);
   emitPlanUpdated(input, input.plan);
+
+  if (remainingOutputCount === 0) {
+    input.job.status = "succeeded";
+    input.job.error = undefined;
+    emitJobCompleted(input, input.plan, input.job.id, input.job.outputs);
+    emitPlanUpdated(input, input.plan);
+    return;
+  }
 
   const toolCallId = `tool-call-${randomUUID()}`;
   const toolStartedAt = Date.now();
@@ -226,7 +315,10 @@ async function executeGenerationJob(input: AgentPlanExecutionInput & {
     const references = await resolveJobReferences(input.plan, input.job, input.selectedReferencesByKey);
     throwIfAborted(input.signal);
 
-    const request = createJobImageProviderInput(input.plan, input.job);
+    const request = {
+      ...createJobImageProviderInput(input.plan, input.job, input.runId),
+      count: remainingOutputCount
+    };
     const response =
       references.referenceImages.length > 0
         ? await runReferenceImageGeneration(
@@ -242,13 +334,18 @@ async function executeGenerationJob(input: AgentPlanExecutionInput & {
         : await runTextToImageGeneration(request, input.provider, input.signal);
     throwIfAborted(input.signal);
 
-    input.job.outputs = response.record.outputs;
-    const successfulOutputs = response.record.outputs.filter((output) => output.status === "succeeded" && output.asset);
-    const failedOutputs = response.record.outputs.filter((output) => output.status === "failed");
-    input.job.status = successfulOutputs.length > 0 && failedOutputs.length === 0 ? "succeeded" : "failed";
+    const retriedOutputs = response.record.outputs;
+    const successfulNewOutputs = retriedOutputs.filter((output) => output.status === "succeeded" && output.asset);
+    const failedOutputs = retriedOutputs.filter((output) => output.status === "failed");
+    input.job.outputs = [...existingSuccessfulOutputs, ...retriedOutputs];
+    const successfulOutputs = input.job.outputs.filter((output) => output.status === "succeeded" && output.asset);
+    // A partially successful job still has usable outputs. Treat it as succeeded so downstream
+    // jobs can consume those outputs, but keep a warning and let the plan finish as "partial".
+    const outputCountFulfilled = successfulOutputs.length >= input.job.count;
+    input.job.status = successfulOutputs.length > 0 ? "succeeded" : "failed";
     input.job.error =
-      input.job.status === "failed"
-        ? response.record.error ?? failedOutputs[0]?.error ?? "Agent image generation failed."
+      !outputCountFulfilled && failedOutputs.length > 0
+        ? response.record.error ?? failedOutputs[0]?.error ?? "Some Agent images failed."
         : undefined;
     input.plan.updatedAt = new Date().toISOString();
     emitToolCall(input, input.plan, input.job.id, {
@@ -259,7 +356,7 @@ async function executeGenerationJob(input: AgentPlanExecutionInput & {
       output: {
         generationId: response.record.id,
         status: response.record.status,
-        outputCount: response.record.outputs.length,
+        outputCount: input.job.outputs.length,
         successfulOutputCount: successfulOutputs.length,
         failedOutputCount: failedOutputs.length,
         referenceAssetIds: references.referenceAssetIds
@@ -267,7 +364,7 @@ async function executeGenerationJob(input: AgentPlanExecutionInput & {
       error: input.job.error
     });
 
-    for (const output of successfulOutputs) {
+    for (const output of successfulNewOutputs) {
       if (output.asset) {
         emitAssetPreview(input, input.plan, input.job.id, output.id, output.asset);
       }
@@ -284,6 +381,7 @@ async function executeGenerationJob(input: AgentPlanExecutionInput & {
       input.job.status = "cancelled";
       input.job.error = "Agent run was cancelled.";
       input.plan.updatedAt = new Date().toISOString();
+      // A cancelled run has already been closed with run_cancelled; do not report a tool failure after it.
       emitToolCall(input, input.plan, input.job.id, {
         phase: "failed",
         toolCallId,
@@ -311,7 +409,7 @@ async function executeGenerationJob(input: AgentPlanExecutionInput & {
   }
 }
 
-function createJobImageProviderInput(plan: GenerationPlan, job: GenerationJob): ImageProviderInput {
+function createJobImageProviderInput(plan: GenerationPlan, job: GenerationJob, runId: string): ImageProviderInput {
   const size = job.size ?? plan.defaults.size;
   const quality = job.quality ?? plan.defaults.quality;
   const outputFormat = job.outputFormat ?? plan.defaults.outputFormat;
@@ -325,7 +423,10 @@ function createJobImageProviderInput(plan: GenerationPlan, job: GenerationJob): 
     sizeApiValue: sizeToApiValue(size),
     quality,
     outputFormat,
-    count: job.count
+    count: job.count,
+    agentPlanId: plan.id,
+    agentRunId: runId,
+    agentJobId: job.id
   };
 }
 
@@ -358,6 +459,15 @@ async function resolveGenerationReference(
 ): Promise<{ referenceImage: ReferenceImageInput; assetId?: string }> {
   if (reference.kind === "selected_canvas_image") {
     const selected = selectedReferenceFor(reference, selectedReferencesByKey);
+    // The planner receives a downscaled preview; generation must use the stored original.
+    const assetId = selected?.assetId ?? reference.assetId;
+    if (assetId) {
+      const stored = await storedAssetReference(assetId);
+      if (stored) {
+        return stored;
+      }
+    }
+
     if (selected?.dataUrl) {
       return {
         referenceImage: {
@@ -366,14 +476,6 @@ async function resolveGenerationReference(
         },
         assetId: selected.assetId
       };
-    }
-
-    const assetId = selected?.assetId ?? reference.assetId;
-    if (assetId) {
-      const stored = await storedAssetReference(assetId);
-      if (stored) {
-        return stored;
-      }
     }
 
     throw new Error(`Selected reference "${reference.assetId ?? reference.label ?? "unknown"}" is not available to the Agent executor.`);
@@ -483,13 +585,50 @@ function dependenciesSucceeded(plan: GenerationPlan, jobId: string): boolean {
     .every((edge) => plan.jobs.find((job) => job.id === edge.fromJobId)?.status === "succeeded");
 }
 
-function dependencyFailed(plan: GenerationPlan, jobId: string): boolean {
-  return plan.edges
-    .filter((edge) => edge.toJobId === jobId)
-    .some((edge) => {
-      const status = plan.jobs.find((job) => job.id === edge.fromJobId)?.status;
-      return status === "failed" || status === "blocked" || status === "cancelled";
-    });
+// Marks queued jobs whose upstream work can never succeed. Blocking one job can block its own
+// dependents (A -> B -> C), so the scan repeats until no job changes; whatever is still queued
+// afterwards sits in a dependency cycle and must not wait forever.
+function blockQueuedJobsWithUnsatisfiedDependencies(plan: GenerationPlan, input: AgentPlanExecutionInput): number {
+  const statuses = new Map(plan.jobs.map((job) => [job.id, job.status]));
+  let blockedCount = 0;
+
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const job of plan.jobs) {
+      if (job.status !== "queued") {
+        continue;
+      }
+
+      // A missing upstream job (undefined status) is treated like a failed one.
+      const upstreamFailed = plan.edges
+        .filter((edge) => edge.toJobId === job.id)
+        .some((edge) => {
+          const status = statuses.get(edge.fromJobId);
+          return status === undefined || status === "failed" || status === "blocked" || status === "cancelled";
+        });
+      if (upstreamFailed) {
+        job.status = "blocked";
+        job.error = "Blocked because an upstream Agent job failed or was cancelled.";
+        job.outputs = [];
+        statuses.set(job.id, "blocked");
+        emitJobBlocked(input, plan, job.id, job.error);
+        blockedCount += 1;
+        changed = true;
+      }
+    }
+  }
+
+  for (const job of plan.jobs) {
+    if (job.status === "queued") {
+      job.status = "blocked";
+      job.error = "Blocked because its dependencies form a cycle or never completed.";
+      job.outputs = [];
+      emitJobBlocked(input, plan, job.id, job.error);
+      blockedCount += 1;
+    }
+  }
+
+  return blockedCount;
 }
 
 function markRunnableJobsBlocked(plan: GenerationPlan, reason: string): void {
@@ -518,7 +657,8 @@ function markPlanCancelled(plan: GenerationPlan): void {
 
 function resolvePlanStatus(plan: GenerationPlan): GenerationPlan["status"] {
   const statuses = plan.jobs.map((job) => job.status);
-  if (statuses.every((status) => status === "succeeded")) {
+  // An empty plan, or one whose jobs never ran, has not succeeded.
+  if (statuses.length > 0 && statuses.every((status) => status === "succeeded")) {
     return "succeeded";
   }
   if (statuses.some((status) => status === "succeeded")) {
@@ -531,11 +671,7 @@ function resolvePlanStatus(plan: GenerationPlan): GenerationPlan["status"] {
 }
 
 function emitPlanUpdated(input: AgentPlanExecutionInput, plan: GenerationPlan): void {
-  if (!input.isRunActive()) {
-    return;
-  }
-
-  input.sendEvent({
+  sendExecutionEvent(input, {
     type: "plan_updated",
     requestId: input.requestId,
     runId: input.runId,
@@ -544,8 +680,16 @@ function emitPlanUpdated(input: AgentPlanExecutionInput, plan: GenerationPlan): 
   });
 }
 
+// Execution events stop as soon as the run is no longer active (cancelled or replaced), so a
+// client never receives job or tool updates after the terminal run event.
+function sendExecutionEvent(input: AgentPlanExecutionInput, event: AgentServerEvent): void {
+  if (input.isRunActive()) {
+    input.sendEvent(event);
+  }
+}
+
 function emitJobStarted(input: AgentPlanExecutionInput, plan: GenerationPlan, jobId: string): void {
-  input.sendEvent({
+  sendExecutionEvent(input, {
     type: "job_started",
     requestId: input.requestId,
     runId: input.runId,
@@ -570,7 +714,7 @@ function emitToolCall(
     timestamp: new Date().toISOString(),
     ...event
   };
-  input.sendEvent(toolEvent);
+  sendExecutionEvent(input, toolEvent);
 }
 
 function emitJobCompleted(
@@ -578,9 +722,9 @@ function emitJobCompleted(
   plan: GenerationPlan,
   jobId: string,
   outputs: GenerationOutput[],
-  record: GenerationRecord
+  record?: GenerationRecord
 ): void {
-  input.sendEvent({
+  sendExecutionEvent(input, {
     type: "job_completed",
     requestId: input.requestId,
     runId: input.runId,
@@ -593,7 +737,7 @@ function emitJobCompleted(
 }
 
 function emitJobFailed(input: AgentPlanExecutionInput, plan: GenerationPlan, jobId: string, error: string): void {
-  input.sendEvent({
+  sendExecutionEvent(input, {
     type: "job_failed",
     requestId: input.requestId,
     runId: input.runId,
@@ -605,7 +749,7 @@ function emitJobFailed(input: AgentPlanExecutionInput, plan: GenerationPlan, job
 }
 
 function emitJobBlocked(input: AgentPlanExecutionInput, plan: GenerationPlan, jobId: string, reason: string): void {
-  input.sendEvent({
+  sendExecutionEvent(input, {
     type: "job_blocked",
     requestId: input.requestId,
     runId: input.runId,
@@ -623,7 +767,7 @@ function emitAssetPreview(
   outputId: string,
   asset: GeneratedAsset
 ): void {
-  input.sendEvent({
+  sendExecutionEvent(input, {
     type: "asset_preview",
     requestId: input.requestId,
     runId: input.runId,
@@ -701,7 +845,7 @@ function isExecutableGenerationJob(value: unknown): value is GenerationJob {
   }
 
   return (
-    typeof value.id === "string" &&
+    isNonEmptyString(value.id) &&
     typeof value.prompt === "string" &&
     isExecutableGenerationCount(value.count) &&
     isJobRole(value.role) &&
@@ -803,4 +947,8 @@ function isOneOf<T extends string>(value: unknown, values: readonly T[]): value 
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
 }

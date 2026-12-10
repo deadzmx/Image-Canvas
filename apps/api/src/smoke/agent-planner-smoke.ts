@@ -99,6 +99,7 @@ async function main(): Promise<void> {
   smokeModelOptionalOutputAliases();
   smokeModelReferenceAliases();
   smokeModelJobRoleAliases();
+  smokeRequestedOutputCountDetection();
 
   console.log("agent planner smoke checks passed");
 }
@@ -1286,15 +1287,15 @@ async function smokeSingleCombinedSelectedReferenceLimitQuestion(): Promise<void
   const result = await createGenerationPlan({
     userText: "把所有图合成一张海报。",
     defaults,
-    selectedReferences: selectedReferencesMany(4),
+    selectedReferences: selectedReferencesMany(12),
     llmConfig: llmConfigFixture(),
     now,
     runner: staticPlannerRunner(planFixture())
   });
 
-  expect(!result.ok, "single combined output with more than three references asks for user input");
+  expect(!result.ok, "single combined output with more than eleven references asks for user input");
   expect(result.code === "agent_requires_user_input", "single combined output limit uses user-input code");
-  expect(result.message.includes("at most 3"), "single combined output limit names the per-job reference cap");
+  expect(result.message.includes("at most 11"), "single combined output limit names the per-job reference cap");
 }
 
 async function smokeRecentOutputEditWithoutReferencesStillAsks(): Promise<void> {
@@ -1689,6 +1690,33 @@ function smokeModelJobRoleAliases(): void {
   expect(result.plan.jobs[2]?.role === "style_anchor", "style_reference role maps to style_anchor");
   expect(result.plan.jobs[3]?.role === "reference_anchor", "base_image role maps to reference_anchor");
   expect(result.plan.jobs[4]?.role === "variation", "variant role maps to variation");
+}
+
+function smokeRequestedOutputCountDetection(): void {
+  const requestedCountText = (userText: string): string => {
+    const message = buildPlannerUserMessage({
+      userText,
+      defaults,
+      selectedReferences: [],
+      supportsVision: false
+    });
+    return typeof message.content === "string" ? message.content : "";
+  };
+
+  expect(
+    requestedCountText("Generate 5 different fashion poster images.").includes("requested final output count: 5"),
+    "explicit image count is detected with a modifier before the image noun"
+  );
+  expect(requestedCountText("Generate 3 different images.").includes("requested final output count: 3"), "single modifier count is detected");
+  expect(
+    !requestedCountText("Create a product image for 6 year old kids.").includes("requested final output count"),
+    "an age is not mistaken for a requested output count"
+  );
+  expect(
+    !requestedCountText("Design a 12 inch print of the product image.").includes("requested final output count"),
+    "a physical size is not mistaken for a requested output count"
+  );
+  expect(requestedCountText("Generate one image.").includes("requested final output count: 1"), "a spelled-out single image count is still detected");
 }
 
 function validate(plan: Record<string, unknown>, references: AgentSelectedCanvasReference[]): GenerationPlanValidationResult {

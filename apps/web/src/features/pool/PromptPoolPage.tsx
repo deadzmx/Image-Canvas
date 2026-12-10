@@ -55,6 +55,16 @@ const LOAD_MORE_COUNT = 72;
 const AUTO_LOAD_SCROLL_THRESHOLD = 720;
 const PRIORITY_IMAGE_COUNT = 24;
 
+// Load failures are stored as lazy text so they follow language changes; the
+// prompt pool itself is not refetched when the locale changes.
+type PoolErrorMessage = string | (() => string);
+
+class PoolRequestError extends Error {
+  constructor(readonly status: number) {
+    super(`Prompt pool request failed with status ${status}.`);
+  }
+}
+
 export function PromptPoolPage({ onUsePrompt }: PromptPoolPageProps) {
   const { locale, t } = useI18n();
   const [items, setItems] = useState<PromptPoolItem[]>([]);
@@ -65,13 +75,16 @@ export function PromptPoolPage({ onUsePrompt }: PromptPoolPageProps) {
   const [sortMode, setSortMode] = useState<PromptPoolSortMode>("latest");
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_COUNT);
   const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<PoolErrorMessage | null>(null);
   const [statusMessage, setStatusMessage] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [selectedItem, setSelectedItem] = useState<PromptPoolItem | null>(null);
   const [favoriteGroups, setFavoriteGroups] = useState<PromptFavoriteGroup[]>([]);
   const [favoriteItems, setFavoriteItems] = useState<PromptFavoriteItem[]>([]);
   const [favoritePopoverSourceId, setFavoritePopoverSourceId] = useState<string | null>(null);
+  // The page alert sits behind the detail backdrop, so a failed handoff from the
+  // dialog is repeated inside it; any other error stays page-level only.
+  const [isHandoffErrorInDialog, setIsHandoffErrorInDialog] = useState(false);
   const [favoriteGroupDraft, setFavoriteGroupDraft] = useState("");
   const [favoriteSparkSourceId, setFavoriteSparkSourceId] = useState<string | null>(null);
   const [lastFavoriteToastSourceId, setLastFavoriteToastSourceId] = useState<string | null>(null);
@@ -84,33 +97,47 @@ export function PromptPoolPage({ onUsePrompt }: PromptPoolPageProps) {
   const deferredQuery = useDeferredValue(query);
   const numberFormat = useMemo(() => new Intl.NumberFormat(locale, { maximumFractionDigits: 1, notation: "compact" }), [locale]);
   const columnCount = usePromptPoolColumnCount();
+  // The translator changes with the locale. Loaders read it through a ref so
+  // switching language re-renders the copy without refetching the prompt pool.
+  const translateRef = useRef(t);
+  // Assign during render so the lazy error renderer sees the new locale immediately.
+  translateRef.current = t;
 
   useEffect(() => {
     const controller = new AbortController();
 
     async function loadPool(): Promise<void> {
       setIsLoading(true);
-      setError("");
+      setError(null);
 
       try {
         const response = await fetch("/api/pool", { signal: controller.signal });
         if (!response.ok) {
-          throw new Error(t("poolRequestFailed", { status: response.status }));
+          throw new PoolRequestError(response.status);
         }
 
         const body = (await response.json()) as PromptPoolResponse;
-        if (!Array.isArray(body.items) || !body.summary) {
-          throw new Error(t("poolServiceInvalidData"));
-        }
-
         if (!controller.signal.aborted) {
+          if (!Array.isArray(body.items) || !body.summary) {
+            setError(() => translateRef.current("poolServiceInvalidData"));
+            return;
+          }
+
           setItems(body.items);
           setSummary(body.summary);
-          setError(body.available ? "" : t("poolDataMissing"));
+          if (!body.available) {
+            setError(() => translateRef.current("poolDataMissing"));
+          }
         }
       } catch (loadError) {
         if (!controller.signal.aborted) {
-          setError(loadError instanceof Error ? loadError.message : t("poolLoadFailed"));
+          setError(() =>
+            loadError instanceof PoolRequestError
+              ? translateRef.current("poolRequestFailed", { status: loadError.status })
+              : loadError instanceof Error
+                ? loadError.message
+                : translateRef.current("poolLoadFailed")
+          );
         }
       } finally {
         if (!controller.signal.aborted) {
@@ -124,7 +151,7 @@ export function PromptPoolPage({ onUsePrompt }: PromptPoolPageProps) {
     return () => {
       controller.abort();
     };
-  }, [t]);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -163,6 +190,12 @@ export function PromptPoolPage({ onUsePrompt }: PromptPoolPageProps) {
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
     };
+  }, [selectedItem]);
+
+  useEffect(() => {
+    if (!selectedItem) {
+      setIsHandoffErrorInDialog(false);
+    }
   }, [selectedItem]);
 
   const modelOptions = useMemo(() => modelFilterOptions(items), [items]);
@@ -232,9 +265,14 @@ export function PromptPoolPage({ onUsePrompt }: PromptPoolPageProps) {
       }
     } catch {
       if (!signal?.aborted) {
-        setError(t("favoriteLoadFailed"));
+        setError(translateRef.current("favoriteLoadFailed"));
       }
     }
+  }
+
+  function handleUseToCanvasFailed(inDialog: boolean): void {
+    setError(t("poolUseToCanvasFailed"));
+    setIsHandoffErrorInDialog(inDialog);
   }
 
   async function copyPrompt(item: PromptPoolItem): Promise<void> {
@@ -361,6 +399,8 @@ export function PromptPoolPage({ onUsePrompt }: PromptPoolPageProps) {
     );
   }
 
+  const errorText = typeof error === "function" ? error() : error;
+
   return (
     <main className="pool-page app-view" data-testid="pool-page" ref={scrollRootRef}>
       <div className="pool-page__inner">
@@ -438,10 +478,10 @@ export function PromptPoolPage({ onUsePrompt }: PromptPoolPageProps) {
           </button>
         </section>
 
-        {error ? (
+        {errorText ? (
           <div className="pool-alert pool-alert--error" data-testid="pool-error" role="alert">
             <X className="size-4 shrink-0" aria-hidden="true" />
-            <p>{error}</p>
+            <p>{errorText}</p>
           </div>
         ) : null}
         {statusMessage ? (
@@ -492,6 +532,7 @@ export function PromptPoolPage({ onUsePrompt }: PromptPoolPageProps) {
                       onFavorite={() => void togglePromptFavorite(item)}
                       onOpen={() => setSelectedItem(item)}
                       onUse={() => onUsePrompt(item)}
+                      onUseFailed={() => handleUseToCanvasFailed(false)}
                     />
                   ))}
                 </div>
@@ -506,6 +547,7 @@ export function PromptPoolPage({ onUsePrompt }: PromptPoolPageProps) {
       {selectedItem ? (
         <PromptPoolDetailDialog
           copied={copiedId === selectedItem.id}
+          errorText={isHandoffErrorInDialog ? (errorText ?? "") : ""}
           favorite={favoriteBySourceId.get(selectedItem.id)}
           favoriteSpark={favoriteSparkSourceId === selectedItem.id}
           item={selectedItem}
@@ -514,6 +556,7 @@ export function PromptPoolPage({ onUsePrompt }: PromptPoolPageProps) {
           onCopy={() => void copyPrompt(selectedItem)}
           onFavorite={() => void togglePromptFavorite(selectedItem)}
           onUse={() => onUsePrompt(selectedItem)}
+          onUseFailed={() => handleUseToCanvasFailed(true)}
         />
       ) : null}
       {favoritePopoverItem && favoritePopoverFavorite ? (
@@ -551,7 +594,8 @@ function PromptPoolCard({
   onCopy,
   onFavorite,
   onOpen,
-  onUse
+  onUse,
+  onUseFailed
 }: {
   copied: boolean;
   favorite: PromptFavoriteItem | undefined;
@@ -563,6 +607,7 @@ function PromptPoolCard({
   onFavorite: () => void;
   onOpen: () => void;
   onUse: () => string | null;
+  onUseFailed: () => void;
 }) {
   const { t } = useI18n();
   const excerpt = promptExcerpt(item.prompt);
@@ -648,7 +693,7 @@ function PromptPoolCard({
               href="/canvas"
               rel="noopener noreferrer"
               target="_blank"
-              onClick={(event) => applyPromptPoolLinkHandoff(event, onUse)}
+              onClick={(event) => applyPromptPoolLinkHandoff(event, onUse, onUseFailed)}
             >
               <WandSparkles className="size-4" aria-hidden="true" />
               {t("poolUseToCanvas")}
@@ -662,6 +707,7 @@ function PromptPoolCard({
 
 function PromptPoolDetailDialog({
   copied,
+  errorText,
   favorite,
   favoriteSpark,
   item,
@@ -669,9 +715,11 @@ function PromptPoolDetailDialog({
   onClose,
   onCopy,
   onFavorite,
-  onUse
+  onUse,
+  onUseFailed
 }: {
   copied: boolean;
+  errorText: string;
   favorite: PromptFavoriteItem | undefined;
   favoriteSpark: boolean;
   item: PromptPoolItem;
@@ -680,6 +728,7 @@ function PromptPoolDetailDialog({
   onCopy: () => void;
   onFavorite: () => void;
   onUse: () => string | null;
+  onUseFailed: () => void;
 }) {
   const { t } = useI18n();
 
@@ -752,6 +801,15 @@ function PromptPoolDetailDialog({
           </aside>
         </div>
 
+        {errorText ? (
+          <div className="px-4 pt-3">
+            <div className="pool-alert pool-alert--error" data-testid="pool-detail-error" role="alert">
+              <X className="size-4 shrink-0" aria-hidden="true" />
+              <p>{errorText}</p>
+            </div>
+          </div>
+        ) : null}
+
         <footer className="pool-modal__actions">
           <button className="secondary-action h-10" data-copied={copied} type="button" onClick={onCopy}>
             {copied ? <CheckCircle2 className="size-4" aria-hidden="true" /> : <Copy className="size-4" aria-hidden="true" />}
@@ -762,7 +820,7 @@ function PromptPoolDetailDialog({
             href="/canvas"
             rel="noopener noreferrer"
             target="_blank"
-            onClick={(event) => applyPromptPoolLinkHandoff(event, onUse)}
+            onClick={(event) => applyPromptPoolLinkHandoff(event, onUse, onUseFailed)}
           >
             <WandSparkles className="size-4" aria-hidden="true" />
             {t("poolUseToCanvas")}
@@ -779,11 +837,17 @@ function PromptPoolDetailDialog({
   );
 }
 
-function applyPromptPoolLinkHandoff(event: MouseEvent<HTMLAnchorElement>, onUse: () => string | null): void {
+function applyPromptPoolLinkHandoff(event: MouseEvent<HTMLAnchorElement>, onUse: () => string | null, onUseFailed: () => void): void {
   const handoffUrl = onUse();
   if (handoffUrl) {
     event.currentTarget.href = handoffUrl;
+    return;
   }
+
+  // Without a handoff URL the canvas would open without the prompt, so keep the
+  // user on the pool and surface the failure instead.
+  event.preventDefault();
+  onUseFailed();
 }
 
 function PromptFavoritePopover({

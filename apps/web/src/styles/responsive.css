@@ -151,7 +151,7 @@
   .gallery-card__actions,
   .gallery-feature .gallery-card__actions {
     width: 100%;
-    grid-template-columns: repeat(4, minmax(2.75rem, 1fr));
+    grid-template-columns: repeat(5, minmax(2.75rem, 1fr));
   }
 
   .gallery-icon-action {
@@ -186,7 +186,7 @@
   }
 
   .reference-preview-card {
-    grid-template-columns: 1.35rem 3.1rem minmax(0, 1fr);
+    grid-template-columns: 1.35rem 3.1rem minmax(0, 1fr) 1.9rem;
   }
 
   .reference-preview-list > .secondary-action {

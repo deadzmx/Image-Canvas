@@ -1,6 +1,11 @@
 import type { Hono } from "hono";
 import { parsePreviewWidth, readStoredAssetPreview } from "../../domain/assets/preview.js";
-import { readStoredAsset, readStoredAssetMetadata, saveReferenceImageInput } from "../../domain/generation/image-generation.js";
+import {
+  readStoredAsset,
+  readStoredAssetMetadata,
+  saveReferenceImageInput,
+  UserFacingAssetError
+} from "../../domain/generation/image-generation.js";
 import { downloadFileName, errorResponse } from "../http/errors.js";
 import { readJson } from "../http/json.js";
 
@@ -8,7 +13,7 @@ export function registerAssetRoutes(app: Hono): void {
   app.post("/api/assets", async (c) => {
     const payload = await readJson(c.req.raw);
     if (!payload.ok) {
-      return c.json(payload.error, 400);
+      return c.json(payload.error, payload.status ?? 400);
     }
 
     if (!isAssetUploadPayload(payload.value)) {
@@ -18,7 +23,10 @@ export function registerAssetRoutes(app: Hono): void {
     try {
       return c.json({ asset: await saveReferenceImageInput(payload.value) });
     } catch (error) {
-      return c.json(errorResponse("asset_upload_failed", errorToMessage(error)), 400);
+      // Unexpected errors (for example disk failures) can contain local paths, so only
+      // explicitly user-facing messages are returned to the client.
+      const message = error instanceof UserFacingAssetError ? error.message : "参考图像上传失败，请重试。";
+      return c.json(errorResponse("asset_upload_failed", message), 400);
     }
   });
 
@@ -96,8 +104,4 @@ function isAssetUploadPayload(input: unknown): input is { dataUrl: string; fileN
     record.dataUrl.trim().length > 0 &&
     (record.fileName === undefined || typeof record.fileName === "string")
   );
-}
-
-function errorToMessage(error: unknown): string {
-  return error instanceof Error && error.message ? error.message : "Asset upload failed.";
 }

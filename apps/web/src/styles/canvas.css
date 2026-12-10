@@ -265,3 +265,22 @@
     animation: none !important;
   }
 }
+
+/*
+ * tldraw fits images with `object-fit: cover`, so resizing an image shape only changes the crop
+ * window. The editor here treats a resize as a real stretch, so the image fills the shape.
+ */
+.tl-image {
+  object-fit: fill;
+}
+
+/*
+ * Chromium on macOS leaves stale edge pixels when an image is moved or resized (tldraw issue
+ * #8482, reproducible on tldraw.com). While the pointer is down, promote image shapes to their own
+ * compositor layer so the layer moves as a whole and no trails stay behind. Removing the hint on
+ * release forces a clean repaint and keeps images sharp when idle.
+ */
+[data-testid="canvas-shell"][data-canvas-interacting="true"] .tl-shape[data-shape-type="image"] {
+  will-change: transform;
+  backface-visibility: hidden;
+}

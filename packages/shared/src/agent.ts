@@ -166,6 +166,8 @@ export interface AgentConversationSummary {
   lastMessagePreview?: string;
   createdAt: string;
   updatedAt: string;
+  /** Monotonic transcript revision used for optimistic concurrency. */
+  revision: number;
 }
 
 export interface AgentConversation {
@@ -175,16 +177,22 @@ export interface AgentConversation {
   trace?: AgentTraceEntry[];
   createdAt: string;
   updatedAt: string;
+  /** Monotonic transcript revision used for optimistic concurrency. */
+  revision: number;
 }
 
 export interface AgentConversationListResponse {
   conversations: AgentConversationSummary[];
+  nextCursor: string | null;
+  hasMore: boolean;
 }
 
 export interface SaveAgentConversationRequest {
   title?: string;
   messages: AgentConversationMessage[];
   trace?: AgentTraceEntry[];
+  /** Omit for the first save or to intentionally overwrite the current revision. */
+  expectedRevision?: number;
 }
 
 export interface SaveAgentConversationResponse {
@@ -216,6 +224,8 @@ export interface AgentCancelRunClientMessage extends AgentBaseClientMessage {
 export interface AgentUserMessageClientMessage extends AgentBaseClientMessage {
   type: "user_message";
   text: string;
+  /** "layout" leaves clean space for typography added later; "render" draws the copy into the image. */
+  imageTextMode?: "layout" | "render";
   selectedReferences?: AgentSelectedCanvasReference[];
   selectedReferenceIds?: string[];
   defaults?: Record<string, unknown>;
@@ -387,7 +397,7 @@ export interface AgentRunCancelledEvent extends AgentBaseServerEvent {
 
 export interface AgentRunDoneEvent extends AgentBaseServerEvent {
   type: "run_done";
-  status: "succeeded" | "failed" | "cancelled";
+  status: "succeeded" | "partial" | "failed" | "cancelled";
 }
 
 export type AgentServerEvent =

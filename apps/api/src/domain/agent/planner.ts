@@ -204,6 +204,7 @@ export interface GenerationPlanAgentRunner {
 
 export interface AgentPlannerInput {
   userText: string;
+  imageTextMode?: "layout" | "render";
   defaults?: unknown;
   selectedReferences?: unknown;
   conversationContext?: AgentPlannerConversationContext;
@@ -322,6 +323,7 @@ export async function createGenerationPlan(input: AgentPlannerInput): Promise<Ag
   const planId = `plan-${randomUUID()}`;
   const message = buildPlannerUserMessage({
     userText,
+    imageTextMode: input.imageTextMode ?? "layout",
     defaults: defaultsResult.defaults,
     selectedReferences,
     supportsVision: input.llmConfig.supportsVision,
@@ -1024,6 +1026,7 @@ export function parseSelectedCanvasReferences(
 
 export function buildPlannerUserMessage(input: {
   userText: string;
+  imageTextMode?: "layout" | "render";
   defaults: GenerationPlanDefaults;
   selectedReferences: AgentSelectedCanvasReference[];
   supportsVision: boolean;
@@ -1061,6 +1064,9 @@ export function buildPlannerUserMessage(input: {
     input.supportsVision
       ? "Vision mode: image data may be attached below when dataUrl is available."
       : "No-vision mode: selected images are reference handles only. Do not claim visual inspection or describe unseen image contents.",
+    input.imageTextMode === "render"
+      ? 'On-image copy mode: render the approved on-image copy directly in the generated image. Put the exact copy into each job prompt and require accurate, legible lettering (no garbled characters or fake glyphs). Keep it short: a title of at most 12 Chinese characters or 6 English words, subtitles of at most 18 Chinese characters or 10 English words, and at most one numeric/evidence tag. If the user explicitly requests no text, follow the user.'
+      : 'On-image copy mode: layout only. Do not draw any text, letters, numbers or logos in the image; reserve clean space for typography added later. Every job prompt must forbid text unless the user explicitly asks for on-image text.',
     "Return only the strict JSON object described by the planning skill."
   ].filter(Boolean).join("\n\n");
 
@@ -1623,7 +1629,7 @@ function requestedOutputCountFromUserText(userText: string): number | undefined 
   }
 
   const descriptiveDigitPattern =
-    /\b(\d{1,2})(?:\s+[\p{L}-]+){0,6}\s+(?:images?|pictures?|photos?|outputs?|variations?|variants?|prompts?)\b/giu;
+    /\b(\d{1,2})(?:\s+[\p{L}-]+){0,3}\s+(?:images?|pictures?|photos?|outputs?|variations?|variants?|prompts?)\b/giu;
   const descriptiveDigitCount = firstValidRequestedOutputCount(text, descriptiveDigitPattern, (value) =>
     positiveIntegerValue(value)
   );
@@ -1639,7 +1645,7 @@ function requestedOutputCountFromUserText(userText: string): number | undefined 
   }
 
   const englishPattern =
-    /\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen)(?:\s+[\p{L}-]+){0,6}\s+(?:images?|pictures?|photos?|outputs?|variations?|variants?|prompts?)\b/giu;
+    /\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen)(?:\s+[\p{L}-]+){0,3}\s+(?:images?|pictures?|photos?|outputs?|variations?|variants?|prompts?)\b/giu;
   return firstValidRequestedOutputCount(text, englishPattern, parseEnglishCountToken);
 }
 
@@ -1650,12 +1656,20 @@ function firstValidRequestedOutputCount(
 ): number | undefined {
   for (const match of text.matchAll(pattern)) {
     const count = parseToken(match[1] ?? "");
-    if (count && count <= MAX_GENERATION_PLAN_IMAGES && !isLikelyReferenceCountMention(text, match)) {
+    if (count && count <= MAX_GENERATION_PLAN_IMAGES && !isLikelyReferenceCountMention(text, match) && !isLikelyNonOutputCount(match)) {
       return count;
     }
   }
 
   return undefined;
+}
+
+// A number that measures something other than the outputs ("for 6 year old kids", "a 12 inch
+// print of the image") is not a requested output count.
+function isLikelyNonOutputCount(match: RegExpMatchArray): boolean {
+  return /^(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen)\s+(?:years?|months?|weeks?|days?|hours?|minutes?|inch(?:es)?|cm|mm|px|pixels?|pt|dpi|kb|mb|gb|percent|%|degrees?|fps|mp|karat|k\s+carat|carats?)\b/iu.test(
+    match[0] ?? ""
+  );
 }
 
 function isLikelyReferenceCountMention(text: string, match: RegExpMatchArray): boolean {

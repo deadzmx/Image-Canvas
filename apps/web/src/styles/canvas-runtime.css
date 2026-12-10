@@ -51,7 +51,12 @@
 }
 
 .app-shell {
+  background: var(--canvas-paper);
   padding-right: var(--ai-panel-width);
+}
+
+.app-shell[data-sidebar-collapsed="true"] {
+  padding-right: 0;
 }
 
 .ai-panel {
@@ -166,7 +171,7 @@
 }
 
 .ai-panel-actions {
-  padding-bottom: max(1rem, calc(1rem + env(safe-area-inset-bottom)));
+  padding-bottom: max(0.75rem, calc(0.75rem + env(safe-area-inset-bottom)));
 }
 
 @media (max-width: 1023px) {

@@ -4,6 +4,7 @@ import { Hono } from "hono";
 import { WebSocketServer } from "ws";
 import { runtimePaths } from "../infrastructure/runtime.js";
 import { errorResponse } from "./http/errors.js";
+import { originGuard } from "./http/origin.js";
 import { registerAgentConfigRoutes } from "./routes/agent-config.js";
 import { registerAgentConversationRoutes } from "./routes/agent-conversations.js";
 import { registerAgentSkillRoutes } from "./routes/agent-skills.js";
@@ -19,7 +20,12 @@ import { registerPromptPoolRoutes } from "./routes/prompt-pool.js";
 import { registerProviderConfigRoutes } from "./routes/provider-config.js";
 import { registerStorageRoutes } from "./routes/storage.js";
 
-export const agentWebSocketServer = new WebSocketServer({ noServer: true });
+export const agentWebSocketServer = new WebSocketServer({
+  noServer: true,
+  // Client references are bounded and normally use asset ids; this keeps accidental large
+  // payloads from exhausting the connection while still comfortably above the client budget.
+  maxPayload: 64 * 1024 * 1024
+});
 export const app = createApp();
 
 export function createApp(): Hono {
@@ -29,6 +35,8 @@ export function createApp(): Hono {
     console.error(error);
     return c.json(errorResponse("internal_error", "Internal server error."), 500);
   });
+
+  app.use("*", originGuard);
 
   registerCoreRoutes(app);
   registerAuthRoutes(app);

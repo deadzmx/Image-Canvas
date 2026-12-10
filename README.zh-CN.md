@@ -14,7 +14,7 @@ GPT Image Canvas 是一个本地优先的 AI 图像画布，支持文生图、�
 - 支持文本提示词生成，也支持选中画布图片作为参考图生成。
 - 默认将项目快照、生成历史和生成资产保存在本地。
 - 支持从 `.env`、应用内配置弹窗或 Codex 登录中选择生成服务。
-- 右侧 Agent Tab 可以把多图需求规划成计划节点，再按依赖关系执行生图任务。
+- 右侧 Agent Tab 可以把多图需求规划成计划卡片，再按依赖关系执行生图任务。
 - 可选启用腾讯云 COS 或 Cloudflare R2 / S3-compatible，将新生成图备份到云端。
 - Gallery 支持查看本地作品，并提供定位、重跑、下载和上传状态。
 
@@ -88,7 +88,9 @@ CODEX_RESPONSES_MODEL=gpt-5.5
 - `/` 是凭据感知首页。没有 provider 时会提供 `Codex 登录` 和 `接入 API`。
 - `/canvas` 是画布工作区。没有 provider 时会返回 `/`。
 - `/pool` 是内置提示池，用于浏览、搜索、收藏、复制和复用精选提示词。
-- `/gallery` 始终可访问，方便在没有凭证时查看本地作品。
+- `/gallery` 始终可访问，方便在没有凭证时查看本地作品。Gallery 支持收藏、标签、合集、服务端筛选/搜索、可选合并同批次（由浏览器记住）、批次内单图多选、详情 ←/→ 浏览、30 天回收站与撤销/清空回收站，以及明确的永久删除。
+
+tldraw 运行时代码会在第一次进入 `/canvas` 时懒加载；首页、Gallery、Pool 只加载轻量外壳。画布打开后会保持挂载并隐藏，因此切换路由不会中断生成任务和 Agent 运行。
 
 Provider 弹窗中的环境变量是只读的。修改 `.env` 后，需要重启 API 或 Docker 容器。
 
@@ -97,13 +99,15 @@ Provider 弹窗中的环境变量是只读的。修改 `.env` 后，需要重启
 右侧面板有两个主要流程：
 
 - `Manual`：输入提示词，选择尺寸、质量和格式后生成。选中一张图片形状时，会切换到参考图生成。
-- `Agent`：描述一个多图任务，可选中最多 3 张画布图片作为参考；确认生成的计划节点后执行。
+- `Agent`：描述一个多图任务，可选中最多 16 张画布图片作为参考（每个生成任务最多引用 3 张）；确认计划后执行。
 
 Agent 规划使用独立于图像 provider 的 OpenAI 兼容聊天配置。请在 Agent LLM 设置中保存 API Key、Base URL、模型、超时和 `supportsVision`。
 
-开启 `supportsVision` 时，选中的图片会作为多模态输入传给规划模型。关闭时，选中图片只作为后续生图的 reference handle，Agent 不应声称自己看过图片内容。当前版本不持久化 Agent 对话消息；刷新页面会清空对话，但已经落在画布上的计划节点会随普通 canvas snapshot 保存。
+开启 `supportsVision` 时，选中的图片会作为多模态输入传给规划模型。关闭时，选中图片只作为后续生图的 reference handle，Agent 不应声称自己看过图片内容。Agent 对话会保存在本地 SQLite，刷新后会恢复；运行中的 Agent 任务会尝试自动重连，刚关闭的标签页也可在服务端断开宽限期内从本地恢复状态并接管运行。部分成功的任务会保留已生成图片，只重试缺失的输出。画布上的临时计划节点不会写入 snapshot，确认与执行都在对话卡片中完成。
 
-计划执行按 DAG 调度。互不依赖的 job 可以并发运行；引用上游生成图的 job 会等待依赖完成；`Retry failed` 会只重跑失败或被阻塞的 job，并保留已成功的上游输出。单个计划最多生成 16 张图，包含中间锚点图。
+对话保存使用乐观 revision，两个标签页不会静默覆盖对方；Gallery 和 Agent 历史使用 keyset 分页；画布在关闭页面或自动保存失败时会保留一份短期的 IndexedDB 恢复草稿。
+
+计划执行按 DAG 调度。互不依赖的 job 会按受控并发运行（最多 2 个同时执行）；引用上游生成图的 job 会等待依赖完成；`Retry failed` 会只重跑失败或被阻塞的 job，并保留已成功的上游输出。单个计划最多生成 16 张图，包含中间锚点图。
 
 ## 云端备份
 
@@ -127,7 +131,7 @@ R2 / S3 字段默认值来自：
 - `R2_DEFAULT_ACCOUNT_ID`
 - `S3_DEFAULT_ENDPOINT`
 
-保存云存储配置前会执行一次测试上传和删除。provider secret 会存储在本地 SQLite 中，读取配置时只返回掩码。云端上传失败不会导致生图失败；图片仍可从本地读取，历史记录会显示上传失败状态。
+保存云存储配置前会执行一次测试上传和删除。provider secret 会存储在本地 SQLite 中。密钥（COS `SecretKey`、S3 `Secret Access Key`）读取时只返回掩码；标识符（COS `SecretId`、S3 `Access Key ID`）会原样返回，用于回填设置表单。云端上传失败不会导致生图失败；图片仍可从本地读取，历史记录会显示上传失败状态。
 
 ## 项目结构
 
@@ -189,6 +193,8 @@ docker compose up --build
 ```
 
 默认打开 [http://localhost:8787](http://localhost:8787)。如需使用其他本地端口，请在启动 Compose 前设置 `.env` 中的 `PORT`。
+
+API 没有鉴权，因此 Compose 默认只把端口发布到 `127.0.0.1`。如需让局域网访问，请在 `.env` 中设置 `BIND_ADDRESS=0.0.0.0`，并把访问地址加入 `ALLOWED_HOSTS`（例如 `ALLOWED_HOSTS=192.168.1.20,app.local`），风险自负。
 
 真实凭证存在时，请使用 `docker compose config --quiet --no-env-resolution` 做校验。普通 `docker compose config` 会展开 env 文件，可能打印密钥。
 

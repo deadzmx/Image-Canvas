@@ -14,13 +14,28 @@ import {
 
 interface ActiveGenerationTask {
   controller: AbortController;
+  completion: Promise<void>;
 }
 
 const activeGenerationTasks = new Map<string, ActiveGenerationTask>();
+const pendingEditRequests = new Map<string, AbortController>();
 
 export function initializeGenerationTaskManager(): void {
   activeGenerationTasks.clear();
   markInterruptedGenerationRecordsFailed();
+}
+
+export async function closeGenerationTaskManager(timeoutMs = 5_000): Promise<void> {
+  const tasks = [...activeGenerationTasks.values()];
+  tasks.forEach((task) => task.controller.abort("server_shutdown"));
+  if (tasks.length === 0) {
+    return;
+  }
+
+  await Promise.race([
+    Promise.allSettled(tasks.map((task) => task.completion)),
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs))
+  ]);
 }
 
 export function startTextToImageGenerationTask(input: ImageProviderInput): GenerationRecord {
@@ -37,8 +52,11 @@ export function startTextToImageGenerationTask(input: ImageProviderInput): Gener
   return record;
 }
 
-export async function startReferenceImageGenerationTask(input: EditImageProviderInput): Promise<GenerationRecord> {
-  const running = await createRunningReferenceImageGeneration(input);
+export async function startReferenceImageGenerationTask(
+  input: EditImageProviderInput,
+  signal?: AbortSignal
+): Promise<GenerationRecord> {
+  const running = await createRunningReferenceImageGeneration(input, signal);
   if (isTerminalGenerationStatus(running.record.status) || activeGenerationTasks.has(running.record.id)) {
     return running.record;
   }
@@ -51,27 +69,47 @@ export async function startReferenceImageGenerationTask(input: EditImageProvider
   return running.record;
 }
 
+export function registerPendingEditRequest(clientRequestId: string, controller: AbortController): void {
+  pendingEditRequests.set(clientRequestId, controller);
+}
+
+export function unregisterPendingEditRequest(clientRequestId: string, controller: AbortController): void {
+  if (pendingEditRequests.get(clientRequestId) === controller) {
+    pendingEditRequests.delete(clientRequestId);
+  }
+}
+
 export function readGenerationTaskRecord(generationId: string): GenerationRecord | undefined {
   return getGenerationRecord(generationId);
 }
 
 export function cancelGenerationTask(generationId: string): GenerationRecord | undefined {
-  activeGenerationTasks.get(generationId)?.controller.abort();
+  pendingEditRequests.get(generationId)?.abort("client_cancelled");
+  activeGenerationTasks.get(generationId)?.controller.abort("client_cancelled");
   return cancelGenerationRecord(generationId);
 }
 
 function startBackgroundGenerationTask(generationId: string, run: (signal: AbortSignal) => Promise<void>): void {
   const controller = new AbortController();
-  activeGenerationTasks.set(generationId, { controller });
+  let completion: Promise<void>;
+  const task: ActiveGenerationTask = {
+    controller,
+    completion: Promise.resolve()
+  };
+  activeGenerationTasks.set(generationId, task);
 
-  void (async () => {
+  completion = (async () => {
     try {
       await run(controller.signal);
     } catch (error) {
-      if (controller.signal.aborted) {
-        cancelGenerationRecord(generationId);
-      } else {
-        failGenerationRecord(generationId, errorToMessage(error));
+      try {
+        if (controller.signal.aborted) {
+          cancelGenerationRecord(generationId);
+        } else {
+          failGenerationRecord(generationId, errorToMessage(error));
+        }
+      } catch {
+        // The database may already be closed during shutdown; the task is gone either way.
       }
     } finally {
       const activeTask = activeGenerationTasks.get(generationId);
@@ -80,6 +118,7 @@ function startBackgroundGenerationTask(generationId: string, run: (signal: Abort
       }
     }
   })();
+  task.completion = completion;
 }
 
 function isTerminalGenerationStatus(status: GenerationRecord["status"]): boolean {

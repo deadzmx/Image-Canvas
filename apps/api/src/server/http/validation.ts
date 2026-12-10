@@ -1,5 +1,5 @@
 import {
-  GENERATION_COUNTS,
+  MAX_GENERATION_COUNT,
   IMAGE_QUALITIES,
   MAX_REFERENCE_IMAGES,
   OUTPUT_FORMATS,
@@ -23,7 +23,9 @@ import {
 import { getStoredAssetFile } from "../../domain/generation/image-generation.js";
 import { isProviderSourceOrder } from "../../domain/providers/provider-config.js";
 import type { EditImageProviderInput, ImageProviderInput } from "../../infrastructure/providers/image-provider.js";
+import { isValidTimeoutMs, MAX_TIMEOUT_MS } from "../../infrastructure/runtime.js";
 import { errorResponse, type ErrorResponseBody, type ParseResult } from "./errors.js";
+import { isPngDataUrl } from "./edit-mask.js";
 
 const MAX_PROJECT_SNAPSHOT_BYTES = 100 * 1024 * 1024;
 const MAX_PROJECT_NAME_LENGTH = 120;
@@ -32,6 +34,7 @@ const MAX_CLIENT_REQUEST_ID_LENGTH = 120;
 export interface ProjectPayload {
   name?: string;
   snapshotJson: string;
+  expectedUpdatedAt?: string;
 }
 
 export function logProjectSaveRejected(error: ErrorResponseBody, request: Request): void {
@@ -105,7 +108,22 @@ export function parseEditPayload(input: unknown): ParseResult<EditImageProviderI
   if (!isRecord(input)) {
     return {
       ok: false,
-      error: errorResponse("unsupported_provider_behavior", "编辑图像需要提供 1-3 张参考图像。")
+      error: errorResponse("unsupported_provider_behavior", `编辑图像需要提供 1-${MAX_REFERENCE_IMAGES} 张参考图像。`)
+    };
+  }
+
+  const maskDataUrl = parseMaskDataUrl(input);
+  if (!maskDataUrl.ok) {
+    return maskDataUrl;
+  }
+
+  // The mask belongs to the first reference image, so it is never valid on its own.
+  const hasReferenceImages =
+    (Array.isArray(input.referenceImages) && input.referenceImages.length > 0) || isRecord(input.referenceImage);
+  if (maskDataUrl.value && !hasReferenceImages) {
+    return {
+      ok: false,
+      error: errorResponse("invalid_mask", "遮罩必须与参考图像一起提供。")
     };
   }
 
@@ -135,8 +153,30 @@ export function parseEditPayload(input: unknown): ParseResult<EditImageProviderI
       referenceImages: referenceImages.value,
       referenceImage: referenceImages.value[0],
       referenceAssetIds: referenceAssetIds.value.length > 0 ? referenceAssetIds.value : undefined,
-      referenceAssetId: referenceAssetIds.value[0]
+      referenceAssetId: referenceAssetIds.value[0],
+      ...(maskDataUrl.value ? { maskDataUrl: maskDataUrl.value } : {})
     }
+  };
+}
+
+function parseMaskDataUrl(input: Record<string, unknown>): ParseResult<string | undefined> {
+  if (input.maskDataUrl === undefined || input.maskDataUrl === null) {
+    return {
+      ok: true,
+      value: undefined
+    };
+  }
+
+  if (typeof input.maskDataUrl !== "string" || !isPngDataUrl(input.maskDataUrl)) {
+    return {
+      ok: false,
+      error: errorResponse("invalid_mask", "遮罩必须是 PNG 格式的图片。")
+    };
+  }
+
+  return {
+    ok: true,
+    value: input.maskDataUrl
   };
 }
 
@@ -150,7 +190,7 @@ function parseReferenceImages(input: Record<string, unknown>): ParseResult<Refer
   if (!rawReferenceImages) {
     return {
       ok: false,
-      error: errorResponse("unsupported_provider_behavior", "编辑图像需要提供 1-3 张参考图像。")
+      error: errorResponse("unsupported_provider_behavior", `编辑图像需要提供 1-${MAX_REFERENCE_IMAGES} 张参考图像。`)
     };
   }
 
@@ -347,10 +387,13 @@ export function parseAgentLlmConfigPayload(input: unknown): ParseResult<SaveAgen
     };
   }
 
-  if (typeof input.timeoutMs !== "number" || !Number.isInteger(input.timeoutMs) || input.timeoutMs <= 0) {
+  if (!isValidTimeoutMs(input.timeoutMs)) {
     return {
       ok: false,
-      error: errorResponse("invalid_agent_config", "Agent LLM timeout must be a positive integer.")
+      error: errorResponse(
+        "invalid_agent_config",
+        `Agent LLM timeout must be a positive integer no greater than ${MAX_TIMEOUT_MS} milliseconds.`
+      )
     };
   }
 
@@ -477,14 +520,17 @@ function parseLocalOpenAIProviderConfig(input: unknown): ParseResult<SaveLocalOp
   }
 
   if (Object.hasOwn(input, "timeoutMs")) {
-    const timeoutMs = parsePositiveIntegerValue(input.timeoutMs);
-    if (!timeoutMs) {
+    if (!isValidTimeoutMs(input.timeoutMs)) {
       return {
         ok: false,
-        error: errorResponse("invalid_provider_config", "Custom OpenAI timeout must be a positive integer.")
+        error: errorResponse(
+          "invalid_provider_config",
+          `Custom OpenAI timeout must be a positive integer no greater than ${MAX_TIMEOUT_MS} milliseconds.`
+        )
       };
     }
-    config.timeoutMs = timeoutMs;
+
+    config.timeoutMs = input.timeoutMs;
   }
 
   return {
@@ -542,6 +588,18 @@ function parseBaseImagePayload(input: unknown): ParseResult<ImageProviderInput> 
     return outputFormat;
   }
 
+  const transparentBackground = parseTransparentBackground(input.transparentBackground);
+  if (!transparentBackground.ok) {
+    return transparentBackground;
+  }
+
+  if (transparentBackground.value && outputFormat.value === "jpeg") {
+    return {
+      ok: false,
+      error: errorResponse("invalid_background", "透明背景仅支持 PNG 或 WebP 格式。")
+    };
+  }
+
   const count = parseCount(input.count);
   if (!count.ok) {
     return count;
@@ -563,7 +621,8 @@ function parseBaseImagePayload(input: unknown): ParseResult<ImageProviderInput> 
       sizeApiValue: resolvedSize.apiValue,
       quality: quality.value,
       outputFormat: outputFormat.value,
-      count: count.value
+      count: count.value,
+      transparentBackground: transparentBackground.value
     }
   };
 }
@@ -679,6 +738,27 @@ function parseOutputFormat(value: unknown): ParseResult<OutputFormat> {
   };
 }
 
+function parseTransparentBackground(value: unknown): ParseResult<boolean> {
+  if (value === undefined) {
+    return {
+      ok: true,
+      value: false
+    };
+  }
+
+  if (typeof value !== "boolean") {
+    return {
+      ok: false,
+      error: errorResponse("invalid_request", "透明背景选项必须是布尔值。")
+    };
+  }
+
+  return {
+    ok: true,
+    value
+  };
+}
+
 function parseCount(value: unknown): ParseResult<GenerationCount> {
   if (value === undefined) {
     return {
@@ -687,32 +767,21 @@ function parseCount(value: unknown): ParseResult<GenerationCount> {
     };
   }
 
-  if (typeof value === "number" && GENERATION_COUNTS.includes(value as GenerationCount)) {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_GENERATION_COUNT) {
     return {
       ok: true,
-      value: value as GenerationCount
+      value
     };
   }
 
   return {
     ok: false,
-    error: errorResponse("invalid_request", "生成数量只能是 1、2、4、8 或 16。")
+    error: errorResponse("invalid_request", `生成数量必须是 1-${MAX_GENERATION_COUNT} 之间的整数。`)
   };
 }
 
 function parseDimension(value: unknown): number {
   return typeof value === "number" ? value : Number.NaN;
-}
-
-function parsePositiveIntegerValue(value: unknown): number | undefined {
-  const parsed =
-    typeof value === "number"
-      ? value
-      : typeof value === "string"
-        ? Number.parseInt(value.trim(), 10)
-        : Number.NaN;
-
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 function parseOptionalString(value: unknown): string | undefined {
@@ -721,14 +790,6 @@ function parseOptionalString(value: unknown): string | undefined {
 
 function stringValue(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
-}
-
-function errorToMessage(error: unknown): string {
-  if (error instanceof Error && error.message) {
-    return error.message;
-  }
-
-  return "Request failed.";
 }
 
 function formatBytes(bytes: number): string {
@@ -800,6 +861,17 @@ export function parseProjectPayload(input: unknown):
     };
   }
 
+  const expectedUpdatedAt = input.expectedUpdatedAt;
+  if (
+    expectedUpdatedAt !== undefined &&
+    (typeof expectedUpdatedAt !== "string" || expectedUpdatedAt.length === 0 || expectedUpdatedAt.length > 80)
+  ) {
+    return {
+      ok: false,
+      error: errorResponse("invalid_expected_updated_at", "expectedUpdatedAt must be a non-empty string.")
+    };
+  }
+
   const name = input.name;
   if (name !== undefined) {
     if (typeof name !== "string" || name.trim().length === 0 || name.length > MAX_PROJECT_NAME_LENGTH) {
@@ -813,7 +885,8 @@ export function parseProjectPayload(input: unknown):
       ok: true,
       value: {
         name: name.trim(),
-        snapshotJson
+        snapshotJson,
+        expectedUpdatedAt
       }
     };
   }
@@ -821,7 +894,8 @@ export function parseProjectPayload(input: unknown):
   return {
     ok: true,
     value: {
-      snapshotJson
+      snapshotJson,
+      expectedUpdatedAt
     }
   };
 }

@@ -1773,6 +1773,22 @@
   box-shadow: inset 3px 0 0 var(--accent-dark);
 }
 
+.agent-history-list__load-more {
+  border: 1px dashed #d9bd9f;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--accent-dark);
+  cursor: pointer;
+  padding: 0.55rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.agent-history-list__load-more:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
 .agent-history-list__item-title,
 .agent-history-list__item-preview,
 .agent-history-list__item-meta {
@@ -2007,4 +2023,19 @@
   .agent-message-copy-button__icon {
     transition: none;
   }
+}
+
+
+.agent-image-text-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.4rem;
+  margin-top: 0.5rem;
+}
+
+.agent-inline-hint {
+  margin-top: 0.4rem;
+  color: var(--muted-ink);
+  font-size: 0.72rem;
+  line-height: 1.45;
 }

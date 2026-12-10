@@ -32,7 +32,7 @@ The manual flow should let users enter a prompt, choose size, quality, output fo
 
 ### Reference Image Editing
 
-When the user selects canvas images and asks to edit, polish, add text, create variations, or redesign based on them, the app should treat selected images as the source of truth. Generated outputs should stay connected to their reference assets.
+When the user selects canvas images and asks to edit, polish, add text, create variations, or redesign based on them, the app should treat selected images as the source of truth. Generated outputs should stay connected to their reference assets. Reference mode should default to matching the first reference image's dimensions, snapping unsupported sizes to the nearest valid generation size, while still letting users opt out and choose a manual size.
 
 ### Agent Planning
 
@@ -41,7 +41,7 @@ The Agent tab converts user intent into a strict `GenerationPlan`. Plans are dra
 Important plan limits:
 
 - Total images across all jobs must be 16 or fewer.
-- Each generation job may use at most 3 resolved reference images.
+- Each generation job may use at most 11 resolved reference images.
 - Dependency source jobs used downstream must produce exactly 1 output.
 - Generated anchor jobs are visible canvas images and count against the cap.
 

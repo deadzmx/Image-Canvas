@@ -1,5 +1,5 @@
 import { relations } from "drizzle-orm";
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { primaryKey, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const projects = sqliteTable("projects", {
   id: text("id").primaryKey(),
@@ -74,6 +74,7 @@ export const agentConversations = sqliteTable("agent_conversations", {
   title: text("title").notNull(),
   messagesJson: text("messages_json").notNull(),
   contextJson: text("context_json").notNull(),
+  revision: integer("revision").notNull().default(0),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull()
 });
@@ -153,6 +154,15 @@ export const generationRecords = sqliteTable("generation_records", {
   status: text("status").notNull(),
   error: text("error"),
   referenceAssetId: text("reference_asset_id").references(() => assets.id),
+  // Normalized PNG mask used by this edit; NULL for ordinary edits and older records.
+  maskAssetId: text("mask_asset_id").references(() => assets.id),
+  // NULL for records written before mask editing existed.
+  maskUsed: integer("mask_used"),
+  // NULL for records written before transparent background support existed.
+  transparentBackground: integer("transparent_background"),
+  agentPlanId: text("agent_plan_id"),
+  agentRunId: text("agent_run_id"),
+  agentJobId: text("agent_job_id"),
   createdAt: text("created_at").notNull()
 });
 
@@ -166,6 +176,58 @@ export const generationOutputs = sqliteTable("generation_outputs", {
   error: text("error"),
   createdAt: text("created_at").notNull()
 });
+
+export const galleryItemMeta = sqliteTable("gallery_item_meta", {
+  outputId: text("output_id")
+    .primaryKey()
+    .references(() => generationOutputs.id, { onDelete: "cascade" }),
+  title: text("title"),
+  notes: text("notes"),
+  favorite: integer("favorite").notNull().default(0),
+  deletedAt: text("deleted_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull()
+});
+
+export const galleryTags = sqliteTable("gallery_tags", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  createdAt: text("created_at").notNull()
+});
+
+export const galleryItemTags = sqliteTable(
+  "gallery_item_tags",
+  {
+    outputId: text("output_id")
+      .notNull()
+      .references(() => generationOutputs.id, { onDelete: "cascade" }),
+    tagId: text("tag_id")
+      .notNull()
+      .references(() => galleryTags.id, { onDelete: "cascade" })
+  },
+  (table) => [primaryKey({ columns: [table.outputId, table.tagId] })]
+);
+
+export const galleryCollections = sqliteTable("gallery_collections", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull()
+});
+
+export const galleryCollectionItems = sqliteTable(
+  "gallery_collection_items",
+  {
+    collectionId: text("collection_id")
+      .notNull()
+      .references(() => galleryCollections.id, { onDelete: "cascade" }),
+    outputId: text("output_id")
+      .notNull()
+      .references(() => generationOutputs.id, { onDelete: "cascade" }),
+    addedAt: text("added_at").notNull()
+  },
+  (table) => [primaryKey({ columns: [table.collectionId, table.outputId] })]
+);
 
 export const generationReferenceAssets = sqliteTable("generation_reference_assets", {
   generationId: text("generation_id")

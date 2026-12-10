@@ -79,7 +79,9 @@ export type StylePresetId = (typeof STYLE_PRESETS)[number]["id"];
 export const IMAGE_QUALITIES: ImageQuality[] = ["auto", "low", "medium", "high"];
 export const OUTPUT_FORMATS: OutputFormat[] = ["png", "jpeg", "webp"];
 export const GENERATION_COUNTS = [1, 2, 4, 8, 16] as const;
-export type GenerationCount = (typeof GENERATION_COUNTS)[number];
+export const MIN_GENERATION_COUNT = 1;
+export const MAX_GENERATION_COUNT = 16;
+export type GenerationCount = number;
 
 export interface ImageSize {
   width: number;

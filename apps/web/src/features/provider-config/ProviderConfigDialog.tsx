@@ -13,11 +13,12 @@ import {
   Save,
   Server,
   ShieldCheck,
+  Trash2,
   UserRound,
   X
 } from "lucide-react";
 import { createPortal } from "react-dom";
-import { useCallback, useEffect, useMemo, useState, type PointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import {
   PROVIDER_SOURCE_IDS,
   type AgentLlmConfigView,
@@ -74,9 +75,28 @@ const emptyAgentLlmForm: AgentLlmFormState = {
   apiKey: "",
   baseUrl: "",
   model: "",
-  timeoutMs: "60000",
+  timeoutMs: "180000",
   supportsVision: false
 };
+
+// Clears a saved Agent LLM config on the server: an empty key with preserveApiKey=false removes it.
+const clearAgentLlmConfigRequest: SaveAgentLlmConfigRequest = {
+  apiKey: "",
+  preserveApiKey: false,
+  baseUrl: "",
+  model: "",
+  timeoutMs: 180000,
+  supportsVision: false
+};
+
+const CODEX_LOGIN_POLL_INTERVAL_MS = 2000;
+const CODEX_LOGIN_POLL_MAX_MS = 15 * 60 * 1000;
+
+interface LoadConfigOptions {
+  signal?: AbortSignal;
+  // Keep unsaved form edits; used for background refreshes the user did not request.
+  preserveDraft?: boolean;
+}
 
 export function ProviderConfigDialog({
   isAuthLoading,
@@ -96,9 +116,24 @@ export function ProviderConfigDialog({
   const [isLoading, setIsLoading] = useState(true);
   const [isAgentConfigLoading, setIsAgentConfigLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
+  const [isDeletingLocalKey, setIsDeletingLocalKey] = useState(false);
+  const [isCodexLoginPending, setIsCodexLoginPending] = useState(false);
   const [message, setMessage] = useState<DialogMessage | null>(null);
   const [draggingSourceId, setDraggingSourceId] = useState<ProviderSourceId | null>(null);
   const [activeTab, setActiveTab] = useState<ProviderConfigTab>("image");
+  const isConfigWriteInFlight = isSaving || isDeletingLocalKey;
+  // Read by the Codex login poller, which must not overwrite a save in progress.
+  const isConfigWriteInFlightRef = useRef(isConfigWriteInFlight);
+  // Translators change with the locale. Loaders read them through refs so the
+  // mount-time fetch does not repeat (and reset the form) on a language switch.
+  const localeRef = useRef(locale);
+  const translateRef = useRef(t);
+
+  useEffect(() => {
+    isConfigWriteInFlightRef.current = isConfigWriteInFlight;
+    localeRef.current = locale;
+    translateRef.current = t;
+  }, [isConfigWriteInFlight, locale, t]);
 
   const sourcesById = useMemo(() => {
     return new Map((config?.sources ?? []).map((source) => [source.id, source]));
@@ -119,14 +154,14 @@ export function ProviderConfigDialog({
   const activeSourceTimeout = activeSource?.details.timeoutMs;
 
   const loadProviderConfig = useCallback(
-    async (signal?: AbortSignal): Promise<ProviderConfigResponse | null> => {
+    async ({ signal, preserveDraft = false }: LoadConfigOptions = {}): Promise<ProviderConfigResponse | null> => {
       setIsLoading(true);
       setMessage(null);
 
       try {
         const response = await fetch("/api/provider-config", { signal });
         if (!response.ok) {
-          throw new Error(await readProviderConfigError(response, locale, t));
+          throw new Error(await readProviderConfigError(response, localeRef.current, translateRef.current));
         }
 
         const body = (await response.json()) as ProviderConfigResponse;
@@ -134,13 +169,13 @@ export function ProviderConfigDialog({
           return null;
         }
 
-        applyProviderConfig(body);
+        applyProviderConfig(body, { preserveDraft });
         return body;
       } catch (error) {
         if (!signal?.aborted) {
           setMessage({
             tone: "error",
-            text: error instanceof Error ? error.message : t("providerConfigLoadFailed")
+            text: error instanceof Error ? error.message : translateRef.current("providerConfigLoadFailed")
           });
         }
         return null;
@@ -150,18 +185,18 @@ export function ProviderConfigDialog({
         }
       }
     },
-    [locale, t]
+    []
   );
 
   const loadAgentConfig = useCallback(
-    async (signal?: AbortSignal): Promise<AgentLlmConfigView | null> => {
+    async ({ signal }: LoadConfigOptions = {}): Promise<AgentLlmConfigView | null> => {
       setIsAgentConfigLoading(true);
       setMessage(null);
 
       try {
         const response = await fetch("/api/agent-config", { signal });
         if (!response.ok) {
-          throw new Error(await readProviderConfigError(response, locale, t));
+          throw new Error(await readProviderConfigError(response, localeRef.current, translateRef.current));
         }
 
         const body = (await response.json()) as AgentLlmConfigView;
@@ -175,7 +210,7 @@ export function ProviderConfigDialog({
         if (!signal?.aborted) {
           setMessage({
             tone: "error",
-            text: error instanceof Error ? error.message : t("agentConfigLoadFailed")
+            text: error instanceof Error ? error.message : translateRef.current("agentConfigLoadFailed")
           });
         }
         return null;
@@ -185,18 +220,82 @@ export function ProviderConfigDialog({
         }
       }
     },
-    [locale, t]
+    []
   );
 
   useEffect(() => {
     const controller = new AbortController();
-    void loadProviderConfig(controller.signal);
-    void loadAgentConfig(controller.signal);
+    void loadProviderConfig({ signal: controller.signal });
+    void loadAgentConfig({ signal: controller.signal });
 
     return () => {
       controller.abort();
     };
   }, [loadAgentConfig, loadProviderConfig]);
+
+  // The parent owns the Codex login dialog and does not report back when it
+  // succeeds, so watch the auth status while a login started from this dialog
+  // may still be in progress and refresh the service state once Codex is ready.
+  useEffect(() => {
+    if (!isCodexLoginPending) {
+      return;
+    }
+
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    let timerId: number | undefined;
+
+    const checkCodexStatus = async (): Promise<void> => {
+      let isCodexAvailable = false;
+      try {
+        const response = await fetch("/api/auth/status", { signal: controller.signal });
+        if (response.ok) {
+          const status = (await response.json()) as AuthStatusResponse;
+          isCodexAvailable = Boolean(status.codex?.available);
+        }
+      } catch {
+        // Transient failures are ignored; the next poll retries until the deadline.
+      }
+
+      if (controller.signal.aborted) {
+        return;
+      }
+
+      // Let a save in progress land first; the next poll applies the newer state.
+      if (isCodexAvailable && !isConfigWriteInFlightRef.current) {
+        controller.abort();
+        setIsCodexLoginPending(false);
+        // A failed reload keeps the load error shown by loadProviderConfig.
+        const refreshedConfig = await loadProviderConfig({ preserveDraft: true });
+        if (refreshedConfig) {
+          setMessage({
+            tone: "success",
+            text: translateRef.current("providerCodexLoginDetected")
+          });
+        }
+        return;
+      }
+
+      if (Date.now() - startedAt >= CODEX_LOGIN_POLL_MAX_MS) {
+        controller.abort();
+        setIsCodexLoginPending(false);
+        return;
+      }
+
+      timerId = window.setTimeout(() => {
+        void checkCodexStatus();
+      }, CODEX_LOGIN_POLL_INTERVAL_MS);
+    };
+
+    timerId = window.setTimeout(() => {
+      void checkCodexStatus();
+    }, CODEX_LOGIN_POLL_INTERVAL_MS);
+
+    return () => {
+      controller.abort();
+      window.clearTimeout(timerId);
+    };
+  }, [isCodexLoginPending, loadProviderConfig]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -214,8 +313,12 @@ export function ProviderConfigDialog({
     };
   }, [onClose]);
 
-  function applyProviderConfig(nextConfig: ProviderConfigResponse): void {
+  function applyProviderConfig(nextConfig: ProviderConfigResponse, options: { preserveDraft?: boolean } = {}): void {
     setConfig(nextConfig);
+    if (options.preserveDraft) {
+      return;
+    }
+
     setSourceOrder(nextConfig.sourceOrder);
     setLocalForm({
       apiKey: "",
@@ -348,10 +451,13 @@ export function ProviderConfigDialog({
       return;
     }
 
-    const shouldPersistAgentConfig = shouldSaveAgentConfig(agentForm, hasSavedAgentKey);
     const agentTimeoutMs = Number.parseInt(agentForm.timeoutMs, 10);
     const agentApiKey = agentForm.apiKey.trim();
     const agentModel = agentForm.model.trim();
+    const isAgentFormCleared = !agentApiKey && !agentForm.baseUrl.trim() && !agentModel;
+    // Clearing every Agent field removes a saved config instead of re-validating it.
+    const shouldClearAgentConfig = isAgentFormCleared && Boolean(agentConfig?.configured || hasSavedAgentKey);
+    const shouldPersistAgentConfig = !isAgentFormCleared && shouldSaveAgentConfig(agentForm, hasSavedAgentKey);
     if (shouldPersistAgentConfig && !agentApiKey && !hasSavedAgentKey) {
       setMessage({
         tone: "error",
@@ -388,50 +494,43 @@ export function ProviderConfigDialog({
         timeoutMs
       }
     };
-    const agentBody: SaveAgentLlmConfigRequest | null = shouldPersistAgentConfig
-      ? {
-          apiKey: agentApiKey,
-          preserveApiKey: !agentApiKey && hasSavedAgentKey,
-          baseUrl: agentForm.baseUrl.trim(),
-          model: agentModel,
-          timeoutMs: agentTimeoutMs,
-          supportsVision: agentForm.supportsVision
-        }
-      : null;
+    const agentBody: SaveAgentLlmConfigRequest | null = shouldClearAgentConfig
+      ? clearAgentLlmConfigRequest
+      : shouldPersistAgentConfig
+        ? {
+            apiKey: agentApiKey,
+            preserveApiKey: !agentApiKey && hasSavedAgentKey,
+            baseUrl: agentForm.baseUrl.trim(),
+            model: agentModel,
+            timeoutMs: agentTimeoutMs,
+            supportsVision: agentForm.supportsVision
+          }
+        : null;
 
     try {
-      const response = await fetch("/api/provider-config", {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(body)
-      });
-      if (!response.ok) {
-        throw new Error(await readProviderConfigError(response, locale, t));
-      }
-
-      const savedConfig = (await response.json()) as ProviderConfigResponse;
-      let savedAgentConfig: AgentLlmConfigView | null = null;
-      if (agentBody) {
-        const agentResponse = await fetch("/api/agent-config", {
-          method: "PUT",
-          headers: {
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify(agentBody)
-        });
-        if (!agentResponse.ok) {
-          throw new Error(await readProviderConfigError(agentResponse, locale, t));
-        }
-        savedAgentConfig = (await agentResponse.json()) as AgentLlmConfigView;
-      }
-
+      const savedConfig = await putProviderConfig(body, locale, t);
+      // The image config is already stored; apply it before the Agent step so a
+      // later failure cannot leave the dialog out of sync with the server.
       applyProviderConfig(savedConfig);
-      if (savedAgentConfig) {
-        applyAgentConfig(savedAgentConfig);
+
+      let agentSaveError: string | null = null;
+      if (agentBody) {
+        try {
+          applyAgentConfig(await putAgentConfig(agentBody, locale, t));
+        } catch (error) {
+          agentSaveError = error instanceof Error ? error.message : t("providerConfigSaveFailed");
+        }
       }
+
       await Promise.all([onRefreshAuthStatus(), onRefreshAgentConfig()]);
+      if (agentSaveError) {
+        setMessage({
+          tone: "error",
+          text: t("providerConfigSavedAgentFailed", { reason: agentSaveError })
+        });
+        return;
+      }
+
       setMessage({
         tone: "success",
         text: savedConfig.activeSource
@@ -448,12 +547,78 @@ export function ProviderConfigDialog({
     }
   }
 
+  async function deleteLocalApiKey(): Promise<void> {
+    if (!config) {
+      return;
+    }
+
+    const timeoutMs = Number.parseInt(localForm.timeoutMs, 10);
+    if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
+      setMessage({
+        tone: "error",
+        text: t("providerLocalTimeoutInvalid")
+      });
+      return;
+    }
+
+    setIsDeletingLocalKey(true);
+    setMessage(null);
+
+    // A key typed but not saved yet is unrelated to the deletion, so keep it in the field.
+    const draftApiKey = localForm.apiKey;
+
+    try {
+      const savedConfig = await putProviderConfig(
+        {
+          sourceOrder,
+          localOpenAI: {
+            apiKey: "",
+            preserveApiKey: false,
+            baseUrl: localForm.baseUrl.trim(),
+            model: localForm.model.trim(),
+            timeoutMs
+          }
+        },
+        locale,
+        t
+      );
+      applyProviderConfig(savedConfig);
+      if (draftApiKey) {
+        updateLocalForm({ apiKey: draftApiKey });
+      }
+
+      await onRefreshAuthStatus();
+      if (savedConfig.localOpenAI.apiKey.hasSecret) {
+        setMessage({
+          tone: "error",
+          text: t("providerLocalApiKeyDeleteFailed")
+        });
+        return;
+      }
+
+      setMessage({
+        tone: "success",
+        text: t("providerLocalApiKeyDeleted")
+      });
+    } catch (error) {
+      setMessage({
+        tone: "error",
+        text: error instanceof Error ? error.message : t("providerLocalApiKeyDeleteFailed")
+      });
+    } finally {
+      setIsDeletingLocalKey(false);
+    }
+  }
+
   async function handleLogoutCodex(): Promise<void> {
+    setIsCodexLoginPending(false);
     await onLogoutCodex();
     await loadProviderConfig();
   }
 
   function handleStartCodexLogin(): void {
+    setMessage(null);
+    setIsCodexLoginPending(true);
     void onStartCodexLogin();
   }
 
@@ -622,6 +787,20 @@ export function ProviderConfigDialog({
                       <div className="provider-secret-pill">
                         <KeyRound className="size-3.5 shrink-0" aria-hidden="true" />
                         {t("providerLocalApiKeySaved", { mask: localApiKeyMask ?? "" })}
+                      </div>
+                    ) : null}
+                    {hasSavedLocalKey ? (
+                      <div className="mt-3 flex flex-wrap items-center">
+                        <button
+                          className="secondary-action h-10"
+                          data-testid="provider-local-api-key-delete"
+                          disabled={isSaving}
+                          type="button"
+                          onClick={() => void deleteLocalApiKey()}
+                        >
+                          {isDeletingLocalKey ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <Trash2 className="size-4" aria-hidden="true" />}
+                          {t("providerLocalApiKeyDelete")}
+                        </button>
                       </div>
                     ) : null}
                   </section>
@@ -847,7 +1026,7 @@ export function ProviderConfigDialog({
         <footer className="provider-config-dialog__footer">
           <button
             className="secondary-action h-10"
-            disabled={isLoading || isAgentConfigLoading || isSaving}
+            disabled={isLoading || isAgentConfigLoading || isConfigWriteInFlight}
             type="button"
             onClick={() => {
               void loadProviderConfig();
@@ -857,7 +1036,13 @@ export function ProviderConfigDialog({
             <RefreshCcw className="size-4" aria-hidden="true" />
             {t("providerRefresh")}
           </button>
-          <button className="primary-action h-10" data-testid="provider-config-save" disabled={isLoading || isAgentConfigLoading || isSaving || !config} type="button" onClick={() => void saveProviderConfig()}>
+          <button
+            className="primary-action h-10"
+            data-testid="provider-config-save"
+            disabled={isLoading || isAgentConfigLoading || isConfigWriteInFlight || !config}
+            type="button"
+            onClick={() => void saveProviderConfig()}
+          >
             {isSaving ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <Save className="size-4" aria-hidden="true" />}
             {t("providerSave")}
           </button>
@@ -1034,6 +1219,36 @@ function shouldSaveAgentConfig(form: AgentLlmFormState, hasSavedApiKey: boolean)
       form.model.trim() ||
       form.supportsVision
   );
+}
+
+async function putProviderConfig(body: SaveProviderConfigRequest, locale: Locale, t: Translate): Promise<ProviderConfigResponse> {
+  const response = await fetch("/api/provider-config", {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(body)
+  });
+  if (!response.ok) {
+    throw new Error(await readProviderConfigError(response, locale, t));
+  }
+
+  return (await response.json()) as ProviderConfigResponse;
+}
+
+async function putAgentConfig(body: SaveAgentLlmConfigRequest, locale: Locale, t: Translate): Promise<AgentLlmConfigView> {
+  const response = await fetch("/api/agent-config", {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(body)
+  });
+  if (!response.ok) {
+    throw new Error(await readProviderConfigError(response, locale, t));
+  }
+
+  return (await response.json()) as AgentLlmConfigView;
 }
 
 async function readProviderConfigError(response: Response, locale: Locale, t: Translate): Promise<string> {

@@ -14,7 +14,7 @@ Local AI image canvas for prompt-to-image generation, reference-image generation
 - Generate from text prompts or use selected canvas images as references.
 - Save project state, generation history, and generated assets locally.
 - Configure image providers from `.env`, the in-app provider dialog, or Codex login.
-- Plan multi-image work in the Agent tab, then execute DAG-based generation jobs around a plan node.
+- Plan multi-image work in the Agent tab, then execute DAG-based generation jobs from the plan card.
 - Optionally back up new generated images to Tencent Cloud COS or Cloudflare R2 / S3-compatible storage.
 - Browse local outputs in Gallery, including rerun, locate, download, and upload status.
 
@@ -88,7 +88,9 @@ You can also open the top-right `配置` dialog and save one local OpenAI-compat
 - `/` is the credential-aware homepage. It offers `Codex 登录` and `接入 API` when no provider is available.
 - `/canvas` is the working canvas. Without a provider, it redirects back to `/`.
 - `/pool` is the bundled Prompt Pool for browsing, searching, favoriting, copying, and reusing curated prompts.
-- `/gallery` remains available even without credentials, so local work can still be viewed.
+- `/gallery` remains available even without credentials, so local work can still be viewed. Gallery supports favorites, tags, collections, server-side filters/search, optional same-batch merging (remembered in the browser), per-image multi-select inside merged batches, a detail lightbox with ←/→ navigation, a 30-day trash with undo/empty-trash, and explicit permanent deletion.
+
+The tldraw runtime is lazy-loaded on the first `/canvas` visit. Home, Gallery, and Pool load a lightweight shell; once the canvas has been opened it stays mounted while hidden so generation and Agent runs survive route changes.
 
 Environment values are read-only in the provider dialog. If you change `.env`, restart the API or Docker container.
 
@@ -97,13 +99,15 @@ Environment values are read-only in the provider dialog. If you change `.env`, r
 The right-side panel has two main flows:
 
 - `Manual`: enter a prompt, choose size/quality/format, and generate. Selecting one image shape switches the flow into reference-image generation.
-- `Agent`: describe a multi-image task, optionally select up to three canvas images, review the generated plan node, then execute it.
+- `Agent`: describe a multi-image task, optionally select up to 16 canvas images as references (each generation job uses at most three); review the plan card, then execute it.
 
 Agent planning uses a separate OpenAI-compatible chat configuration from the image provider. Save it in the Agent LLM settings with API key, Base URL, model, timeout, and `supportsVision`.
 
-When `supportsVision` is enabled, selected images are attached to the planning request as multimodal inputs. When disabled, selected images are passed only as reference handles for later image generation. Agent messages are not persisted in this version; plan nodes already on the canvas are saved with the normal canvas snapshot.
+When `supportsVision` is enabled, selected images are attached to the planning request as multimodal inputs. When disabled, selected images are passed only as reference handles for later image generation. Agent conversations are stored in local SQLite and restored after a refresh; an active run attempts to reconnect, and a run from a just-closed tab is reclaimed from local recovery storage while the server-side disconnect grace is valid. Partially successful jobs keep their successful images and only retry the missing slots. Temporary canvas plan nodes are not written to the normal snapshot; review and execution happen in the chat plan card.
 
-Plan execution is DAG-based. Independent jobs can run in parallel, jobs that reference generated outputs wait for their dependencies, and `Retry failed` reruns failed or blocked jobs while keeping successful upstream outputs. A single plan is capped at 16 generated images, including intermediate anchors.
+Conversation transcripts use optimistic revisions so two tabs cannot silently overwrite each other. Gallery and Agent history are keyset-paginated, and the canvas keeps a short-lived IndexedDB recovery draft for pagehide/autosave failures.
+
+Plan execution is DAG-based. Independent jobs run with bounded concurrency (at most two at a time), jobs that reference generated outputs wait for their dependencies, and `Retry failed` reruns failed or blocked jobs while keeping successful upstream outputs. A single plan is capped at 16 generated images, including intermediate anchors.
 
 ## Cloud Backup
 
@@ -127,7 +131,7 @@ The S3/R2 fields are prefilled from:
 - `R2_DEFAULT_ACCOUNT_ID`
 - `S3_DEFAULT_ENDPOINT`
 
-Saving cloud storage settings performs a test upload and delete before the config is persisted. Provider secrets are stored in local SQLite and only returned as masked values. Cloud upload failures do not fail image generation; the image remains available locally and the history item shows the upload failure.
+Saving cloud storage settings performs a test upload and delete before the config is persisted. Provider secrets are stored in local SQLite. Secret keys (COS `SecretKey`, S3 `Secret Access Key`) are only returned as masked values, while the identifiers (COS `SecretId`, S3 `Access Key ID`) are returned as entered so the settings form can refill them. Cloud upload failures do not fail image generation; the image remains available locally and the history item shows the upload failure.
 
 ## Project Layout
 
@@ -189,6 +193,8 @@ docker compose up --build
 ```
 
 Open [http://localhost:8787](http://localhost:8787) by default. Set `PORT` in `.env` before starting Compose to use a different localhost port.
+
+The API has no authentication, so Compose publishes the port on `127.0.0.1` only. Set `BIND_ADDRESS=0.0.0.0` in `.env` and add the address to `ALLOWED_HOSTS` (for example `ALLOWED_HOSTS=192.168.1.20,app.local`) to expose it to your LAN, at your own risk.
 
 The `/pool` route reads bundled JSON from `prompt-pool-data/prompts-all.json` and optionally `prompt-pool-data/summary.json`. Images are not bundled, mounted, or copied; card images use GitHub raw URLs from the JSON. Advanced users can set `PROMPT_POOL_DIR` to another directory containing `prompts-all.json`.
 

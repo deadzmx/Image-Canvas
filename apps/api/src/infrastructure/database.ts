@@ -124,6 +124,7 @@ CREATE TABLE IF NOT EXISTS agent_conversations (
   title TEXT NOT NULL,
   messages_json TEXT NOT NULL,
   context_json TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -201,6 +202,12 @@ CREATE TABLE IF NOT EXISTS generation_records (
   status TEXT NOT NULL,
   error TEXT,
   reference_asset_id TEXT REFERENCES assets(id),
+  mask_asset_id TEXT REFERENCES assets(id),
+  mask_used INTEGER,
+  transparent_background INTEGER,
+  agent_plan_id TEXT,
+  agent_run_id TEXT,
+  agent_job_id TEXT,
   created_at TEXT NOT NULL
 );
 
@@ -221,12 +228,56 @@ CREATE TABLE IF NOT EXISTS generation_reference_assets (
   PRIMARY KEY (generation_id, position)
 );
 
+CREATE TABLE IF NOT EXISTS gallery_item_meta (
+  output_id TEXT PRIMARY KEY NOT NULL REFERENCES generation_outputs(id) ON DELETE CASCADE,
+  title TEXT,
+  notes TEXT,
+  favorite INTEGER NOT NULL DEFAULT 0,
+  deleted_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gallery_tags (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL COLLATE NOCASE,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gallery_item_tags (
+  output_id TEXT NOT NULL REFERENCES generation_outputs(id) ON DELETE CASCADE,
+  tag_id TEXT NOT NULL REFERENCES gallery_tags(id) ON DELETE CASCADE,
+  PRIMARY KEY (output_id, tag_id)
+);
+
+CREATE TABLE IF NOT EXISTS gallery_collections (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL COLLATE NOCASE,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gallery_collection_items (
+  collection_id TEXT NOT NULL REFERENCES gallery_collections(id) ON DELETE CASCADE,
+  output_id TEXT NOT NULL REFERENCES generation_outputs(id) ON DELETE CASCADE,
+  added_at TEXT NOT NULL,
+  PRIMARY KEY (collection_id, output_id)
+);
+
 CREATE INDEX IF NOT EXISTS generation_records_created_at_idx ON generation_records(created_at);
 CREATE INDEX IF NOT EXISTS generation_outputs_generation_id_idx ON generation_outputs(generation_id);
 CREATE INDEX IF NOT EXISTS generation_outputs_asset_id_idx ON generation_outputs(asset_id);
+CREATE INDEX IF NOT EXISTS generation_outputs_status_created_at_id_idx ON generation_outputs(status, created_at, id);
 CREATE INDEX IF NOT EXISTS generation_reference_assets_generation_id_idx ON generation_reference_assets(generation_id);
 CREATE INDEX IF NOT EXISTS generation_reference_assets_asset_id_idx ON generation_reference_assets(asset_id);
+CREATE INDEX IF NOT EXISTS gallery_item_meta_deleted_at_idx ON gallery_item_meta(deleted_at);
+CREATE INDEX IF NOT EXISTS gallery_item_meta_favorite_deleted_at_idx ON gallery_item_meta(favorite, deleted_at);
+CREATE INDEX IF NOT EXISTS gallery_item_tags_tag_id_idx ON gallery_item_tags(tag_id);
+CREATE INDEX IF NOT EXISTS gallery_collection_items_output_id_idx ON gallery_collection_items(output_id);
+CREATE UNIQUE INDEX IF NOT EXISTS gallery_tags_name_idx ON gallery_tags(name COLLATE NOCASE);
+CREATE UNIQUE INDEX IF NOT EXISTS gallery_collections_name_idx ON gallery_collections(name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS agent_conversations_updated_at_idx ON agent_conversations(updated_at);
+CREATE INDEX IF NOT EXISTS agent_conversations_updated_at_id_idx ON agent_conversations(updated_at, id);
 CREATE UNIQUE INDEX IF NOT EXISTS agent_skills_slug_idx ON agent_skills(slug);
 CREATE UNIQUE INDEX IF NOT EXISTS prompt_favorites_source_idx ON prompt_favorites(source_type, source_id);
 CREATE INDEX IF NOT EXISTS prompt_favorites_group_id_idx ON prompt_favorites(group_id);
@@ -257,6 +308,12 @@ ensureColumn("codex_oauth_tokens", "expires_at", "expires_at TEXT");
 ensureColumn("codex_oauth_tokens", "refreshed_at", "refreshed_at TEXT");
 ensureColumn("codex_oauth_tokens", "unavailable_at", "unavailable_at TEXT");
 ensureColumn("codex_oauth_tokens", "unavailable_reason", "unavailable_reason TEXT");
+ensureColumn("generation_records", "mask_used", "mask_used INTEGER");
+ensureColumn("generation_records", "mask_asset_id", "mask_asset_id TEXT REFERENCES assets(id)");
+ensureColumn("generation_records", "transparent_background", "transparent_background INTEGER");
+ensureColumn("generation_records", "agent_plan_id", "agent_plan_id TEXT");
+ensureColumn("generation_records", "agent_run_id", "agent_run_id TEXT");
+ensureColumn("generation_records", "agent_job_id", "agent_job_id TEXT");
 ensureColumn("provider_configs", "source_order_json", "source_order_json TEXT NOT NULL DEFAULT '[\"env-openai\",\"local-openai\",\"codex\"]'");
 ensureColumn("provider_configs", "local_api_key", "local_api_key TEXT");
 ensureColumn("provider_configs", "local_base_url", "local_base_url TEXT");
@@ -278,6 +335,7 @@ ensureColumn("agent_skills", "is_required", "is_required INTEGER NOT NULL DEFAUL
 ensureColumn("agent_skills", "trigger_mode", "trigger_mode TEXT NOT NULL DEFAULT 'auto'");
 ensureColumn("agent_skills", "trigger_keywords_json", "trigger_keywords_json TEXT NOT NULL DEFAULT '[]'");
 ensureColumn("agent_skills", "files_json", "files_json TEXT NOT NULL DEFAULT '{}'");
+ensureColumn("agent_conversations", "revision", "revision INTEGER NOT NULL DEFAULT 0");
 
 migrateStorageConfigRows();
 backfillGenerationReferenceAssets();

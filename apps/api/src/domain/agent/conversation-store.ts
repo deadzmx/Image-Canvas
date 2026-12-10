@@ -1,4 +1,4 @@
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq, lt, or, sql } from "drizzle-orm";
 import {
   MAX_AGENT_SELECTED_REFERENCES,
   type AgentConversation,
@@ -15,7 +15,7 @@ import { db } from "../../infrastructure/database.js";
 import { agentConversations } from "../../infrastructure/schema.js";
 
 const AGENT_CONVERSATION_HISTORY_LIMIT = 20;
-const AGENT_CONVERSATION_QUERY_LIMIT = 50;
+const AGENT_CONVERSATION_HISTORY_MAX_LIMIT = 100;
 const MAX_AGENT_CONVERSATION_MESSAGES = 200;
 const MAX_AGENT_CONVERSATION_TITLE_LENGTH = 120;
 const MAX_AGENT_CONVERSATION_PREVIEW_LENGTH = 160;
@@ -45,16 +45,120 @@ const emptyContext: AgentConversationContextSnapshot = {
   previousOutputs: []
 };
 
-export function getAgentConversationSummaries(): AgentConversationSummary[] {
+export interface AgentConversationPageCursor {
+  updatedAt: string;
+  id: string;
+}
+
+export interface AgentConversationSummaryPage {
+  conversations: AgentConversationSummary[];
+  nextCursor: AgentConversationPageCursor | null;
+  hasMore: boolean;
+}
+
+export class AgentConversationConflictError extends Error {
+  readonly code = "agent_conversation_conflict";
+
+  constructor(readonly currentRevision: number) {
+    super("The conversation was updated by another tab. Reload it before saving again.");
+  }
+}
+
+export function getAgentConversationSummaries(
+  input: { limit?: number; cursor?: AgentConversationPageCursor } = {}
+): AgentConversationSummaryPage {
+  const limit = Math.min(
+    AGENT_CONVERSATION_HISTORY_MAX_LIMIT,
+    Math.max(1, Math.trunc(input.limit ?? AGENT_CONVERSATION_HISTORY_LIMIT))
+  );
+  let scanCursor = input.cursor;
+  const conversations: AgentConversationSummary[] = [];
+  let hasMore = false;
+
+  // Zero-message rows are context-only conversations. Scan a bounded number of batches so a
+  // page can still fill up without letting a large pile of empty rows stall the request.
+  for (let pass = 0; pass < 5 && conversations.length < limit; pass += 1) {
+    const rows = queryConversationSummaryRows(scanCursor, limit + 1);
+    if (rows.length === 0) {
+      hasMore = false;
+      break;
+    }
+
+    const visibleRows: AgentConversationSummary[] = [];
+    for (const row of rows) {
+      const summary = toAgentConversationSummary(row);
+      if (summary.messageCount > 0) {
+        visibleRows.push(summary);
+      }
+    }
+
+    const remaining = limit - conversations.length;
+    if (visibleRows.length > remaining) {
+      // The page filled in the middle of this batch. Keep the cursor on the last returned row
+      // so the visible rows that did not fit are reachable on the next page.
+      conversations.push(...visibleRows.slice(0, remaining));
+      const lastReturned = conversations[conversations.length - 1];
+      scanCursor = { updatedAt: lastReturned.updatedAt, id: lastReturned.id };
+      hasMore = true;
+      break;
+    }
+
+    conversations.push(...visibleRows);
+    const lastScanned = rows[rows.length - 1];
+    scanCursor = { updatedAt: lastScanned.updatedAt, id: lastScanned.id };
+    const rowsRemainAfterBatch = rows.length > limit;
+    hasMore = rowsRemainAfterBatch;
+
+    if (conversations.length >= limit) {
+      // The page is full. `rowsRemainAfterBatch` tells whether older rows exist after this batch.
+      hasMore = rowsRemainAfterBatch;
+      break;
+    }
+    if (!rowsRemainAfterBatch) {
+      hasMore = false;
+      break;
+    }
+  }
+
+  return {
+    conversations,
+    nextCursor: hasMore ? scanCursor ?? null : null,
+    hasMore
+  };
+}
+
+function queryConversationSummaryRows(
+  cursor: AgentConversationPageCursor | undefined,
+  limit: number
+): Array<{
+  id: string;
+  title: string;
+  messagesJson: string;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+}> {
+  const cursorCondition = cursor
+    ? or(
+        lt(agentConversations.updatedAt, cursor.updatedAt),
+        and(eq(agentConversations.updatedAt, cursor.updatedAt), lt(agentConversations.id, cursor.id))
+      )
+    : undefined;
+
   return db
-    .select()
+    .select({
+      id: agentConversations.id,
+      title: agentConversations.title,
+      messagesJson: agentConversations.messagesJson,
+      revision: agentConversations.revision,
+      createdAt: agentConversations.createdAt,
+      updatedAt: agentConversations.updatedAt
+    })
     .from(agentConversations)
-    .orderBy(desc(agentConversations.updatedAt))
-    .limit(AGENT_CONVERSATION_QUERY_LIMIT)
-    .all()
-    .map((row) => toAgentConversationSummary(row))
-    .filter((summary) => summary.messageCount > 0)
-    .slice(0, AGENT_CONVERSATION_HISTORY_LIMIT);
+    .where(cursorCondition)
+    .orderBy(desc(agentConversations.updatedAt), desc(agentConversations.id))
+    .limit(limit)
+    .all();
 }
 
 export function getAgentConversation(conversationId: string): AgentConversation | undefined {
@@ -77,42 +181,80 @@ export function saveAgentConversation(input: {
   title?: string;
   messages: AgentConversationMessage[];
   trace?: AgentTraceEntry[];
+  expectedRevision?: number;
 }): AgentConversation {
   const id = normalizeConversationId(input.id);
   if (!id) {
     throw new Error("Agent conversation id is required.");
   }
 
-  const existing = getAgentConversationRow(id);
+  let existing = getAgentConversationRow(id);
   const createdAt = existing?.createdAt ?? nowIso();
   const updatedAt = nowIso();
   const messages = sanitizeMessages(input.messages);
-  const trace = sanitizeTrace(input.trace);
+  const existingTrace = existing ? parseConversationPayload(existing.messagesJson).trace : undefined;
+  const trace = input.trace === undefined ? (existingTrace ?? []) : sanitizeTrace(input.trace);
   const title = normalizeTitle(input.title) ?? inferConversationTitle(messages) ?? existing?.title ?? "Agent conversation";
   const messagesJson = JSON.stringify({ messages, trace });
-  const contextJson = existing?.contextJson ?? JSON.stringify(emptyContext);
 
-  if (existing) {
-    db.update(agentConversations)
-      .set({
-        title,
-        messagesJson,
-        contextJson,
-        updatedAt
-      })
-      .where(eq(agentConversations.id, id))
-      .run();
-  } else {
-    db.insert(agentConversations)
-      .values({
+  if (!existing) {
+    try {
+      db.insert(agentConversations)
+        .values({
+          id,
+          title,
+          messagesJson,
+          contextJson: JSON.stringify(emptyContext),
+          revision: 1,
+          createdAt,
+          updatedAt
+        })
+        .run();
+
+      return getAgentConversation(id) ?? {
         id,
         title,
-        messagesJson,
-        contextJson,
+        messages,
+        trace,
         createdAt,
-        updatedAt
-      })
-      .run();
+        updatedAt,
+        revision: 1
+      };
+    } catch (error) {
+      // A WebSocket context save can create the row concurrently. Fall through to the
+      // conditional update instead of failing the first transcript save.
+      existing = getAgentConversationRow(id);
+      if (!existing) {
+        throw error;
+      }
+    }
+  }
+
+  if (input.expectedRevision !== undefined && existing.revision !== input.expectedRevision) {
+    throw new AgentConversationConflictError(existing.revision);
+  }
+
+  const result = db
+    .update(agentConversations)
+    .set({
+      title,
+      messagesJson,
+      updatedAt,
+      revision: sql`${agentConversations.revision} + 1`
+    })
+    .where(
+      and(
+        eq(agentConversations.id, id),
+        input.expectedRevision === undefined
+          ? undefined
+          : eq(agentConversations.revision, input.expectedRevision)
+      )
+    )
+    .run();
+
+  if (result.changes === 0) {
+    const current = getAgentConversationRow(id);
+    throw new AgentConversationConflictError(current?.revision ?? existing.revision);
   }
 
   return getAgentConversation(id) ?? {
@@ -121,7 +263,8 @@ export function saveAgentConversation(input: {
     messages,
     trace,
     createdAt,
-    updatedAt
+    updatedAt,
+    revision: existing.revision + 1
   };
 }
 
@@ -134,30 +277,28 @@ export function saveAgentConversationContext(
     return;
   }
 
-  const existing = getAgentConversationRow(id);
-  const createdAt = existing?.createdAt ?? nowIso();
-  const updatedAt = nowIso();
+  const createdAt = nowIso();
+  const updatedAt = createdAt;
   const contextJson = JSON.stringify(sanitizeContext(context));
 
-  if (existing) {
-    db.update(agentConversations)
-      .set({
-        contextJson,
-        updatedAt
-      })
-      .where(eq(agentConversations.id, id))
-      .run();
-    return;
-  }
-
+  // Context and transcript are written by different actors. An upsert keeps the transcript
+  // untouched and avoids the old read-then-write race with a concurrent transcript save.
   db.insert(agentConversations)
     .values({
       id,
       title: "Agent conversation",
       messagesJson: "[]",
       contextJson,
+      revision: 0,
       createdAt,
       updatedAt
+    })
+    .onConflictDoUpdate({
+      target: agentConversations.id,
+      set: {
+        contextJson,
+        updatedAt
+      }
     })
     .run();
 }
@@ -174,11 +315,19 @@ function toAgentConversation(row: typeof agentConversations.$inferSelect): Agent
     messages: payload.messages,
     trace: payload.trace,
     createdAt: row.createdAt,
-    updatedAt: row.updatedAt
+    updatedAt: row.updatedAt,
+    revision: row.revision
   };
 }
 
-function toAgentConversationSummary(row: typeof agentConversations.$inferSelect): AgentConversationSummary {
+function toAgentConversationSummary(row: {
+  id: string;
+  title: string;
+  messagesJson: string;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+}): AgentConversationSummary {
   const messages = parseConversationPayload(row.messagesJson).messages;
   return {
     id: row.id,
@@ -186,7 +335,8 @@ function toAgentConversationSummary(row: typeof agentConversations.$inferSelect)
     messageCount: messages.length,
     lastMessagePreview: lastMessagePreview(messages),
     createdAt: row.createdAt,
-    updatedAt: row.updatedAt
+    updatedAt: row.updatedAt,
+    revision: row.revision
   };
 }
 
@@ -230,10 +380,8 @@ function sanitizeMessages(input: unknown): AgentConversationMessage[] {
     return [];
   }
 
-  return input.slice(0, MAX_AGENT_CONVERSATION_MESSAGES).flatMap((message) => {
-    const normalized = sanitizeMessage(message);
-    return normalized ? [normalized] : [];
-  });
+  // Messages are stored oldest first, so keep the newest ones when the conversation is too long.
+  return keepLatest(input, MAX_AGENT_CONVERSATION_MESSAGES, sanitizeMessage);
 }
 
 function sanitizeTrace(input: unknown): AgentTraceEntry[] {
@@ -241,10 +389,19 @@ function sanitizeTrace(input: unknown): AgentTraceEntry[] {
     return [];
   }
 
-  return input.slice(0, MAX_AGENT_TRACE_ENTRIES).flatMap((entry) => {
-    const normalized = sanitizeTraceEntry(entry);
-    return normalized ? [normalized] : [];
-  });
+  return keepLatest(input, MAX_AGENT_TRACE_ENTRIES, sanitizeTraceEntry);
+}
+
+function keepLatest<T>(entries: unknown[], limit: number, sanitizeEntry: (entry: unknown) => T | undefined): T[] {
+  const kept: T[] = [];
+  for (let index = entries.length - 1; index >= 0 && kept.length < limit; index -= 1) {
+    const normalized = sanitizeEntry(entries[index]);
+    if (normalized) {
+      kept.push(normalized);
+    }
+  }
+
+  return kept.reverse();
 }
 
 function sanitizeTraceEntry(input: unknown): AgentTraceEntry | undefined {

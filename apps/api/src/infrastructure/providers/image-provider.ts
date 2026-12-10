@@ -1,5 +1,6 @@
 import OpenAI, { APIConnectionTimeoutError, APIError, APIUserAbortError, toFile } from "openai";
 import type { ImageEditParamsNonStreaming, ImageGenerateParamsNonStreaming, ImagesResponse } from "openai/resources/images";
+import { MAX_TIMEOUT_MS, parseEnvTimeoutMs } from "../runtime.js";
 import {
   IMAGE_MODEL,
   type ImageQuality,
@@ -18,6 +19,11 @@ export interface ImageProviderInput {
   quality: ImageQuality;
   outputFormat: OutputFormat;
   count: number;
+  transparentBackground?: boolean;
+  /** Agent batch metadata used only for local Gallery grouping. */
+  agentPlanId?: string;
+  agentRunId?: string;
+  agentJobId?: string;
 }
 
 export interface EditImageProviderInput extends ImageProviderInput {
@@ -25,6 +31,13 @@ export interface EditImageProviderInput extends ImageProviderInput {
   referenceImage?: ReferenceImageInput;
   referenceAssetIds?: string[];
   referenceAssetId?: string;
+  /**
+   * PNG mask for `referenceImages[0]`, already validated and normalized by the server. Transparent
+   * pixels mark the area to edit. The masked reference image is sent as a PNG of the same size.
+   */
+  maskDataUrl?: string;
+  /** Stored mask asset id used to reuse the normalized pixels on reruns. */
+  maskAssetId?: string;
 }
 
 export interface ProviderImage {
@@ -64,6 +77,8 @@ export interface OpenAIImageProviderConfig {
 export const DEFAULT_OPENAI_IMAGE_TIMEOUT_MS = 20 * 60 * 1000;
 const MAX_REFERENCE_IMAGE_BYTES = 50 * 1024 * 1024;
 const MAX_PROVIDER_IMAGE_BYTES = 100 * 1024 * 1024;
+// Bounds the whole download of one provider image URL, in addition to any caller abort signal.
+const PROVIDER_IMAGE_DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 const SUPPORTED_REFERENCE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
 
 type FlexibleImageGenerateParams = Omit<ImageGenerateParamsNonStreaming, "size"> & {
@@ -111,7 +126,7 @@ export function getConfiguredImageModel(): string {
 }
 
 export function parseOpenAIImageTimeoutMs(value: string | undefined): number {
-  return parsePositiveInteger(value, DEFAULT_OPENAI_IMAGE_TIMEOUT_MS);
+  return parseEnvTimeoutMs(value, DEFAULT_OPENAI_IMAGE_TIMEOUT_MS);
 }
 
 export function createOpenAIImageProvider(config: OpenAIImageProviderConfig): ImageProvider {
@@ -125,7 +140,10 @@ class OpenAIImageProvider implements ImageProvider {
     this.client = new OpenAI({
       apiKey: config.apiKey,
       baseURL: config.baseURL,
-      timeout: config.timeoutMs
+      timeout: config.timeoutMs,
+      // The generation layer has its own bounded retry policy; SDK retries would multiply
+      // provider calls and can duplicate paid generations after a gateway timeout.
+      maxRetries: 0
     });
   }
 
@@ -138,7 +156,8 @@ class OpenAIImageProvider implements ImageProvider {
           size: input.sizeApiValue,
           quality: input.quality,
           output_format: input.outputFormat,
-          n: input.count
+          n: input.count,
+          ...(input.transparentBackground ? { background: "transparent" } : {})
         }),
         { signal }
       );
@@ -152,15 +171,18 @@ class OpenAIImageProvider implements ImageProvider {
   async edit(input: EditImageProviderInput, signal?: AbortSignal): Promise<ProviderResult> {
     try {
       const references = await Promise.all(input.referenceImages.map((referenceImage) => dataUrlToFile(referenceImage)));
+      const mask = input.maskDataUrl ? await maskDataUrlToFile(input.maskDataUrl) : undefined;
       const response = await this.client.images.edit(
         imageEditRequestBody({
           model: this.config.model,
           image: references,
+          ...(mask ? { mask } : {}),
           prompt: input.prompt,
           size: input.sizeApiValue,
           quality: input.quality,
           output_format: input.outputFormat,
-          n: input.count
+          n: input.count,
+          ...(input.transparentBackground ? { background: "transparent" } : {})
         }),
         { signal }
       );
@@ -208,11 +230,6 @@ function toProviderError(error: unknown): Error {
 
 function providerHttpStatus(status: number | undefined): number {
   return typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599 ? status : 502;
-}
-
-function parsePositiveInteger(value: string | undefined, fallback: number): number {
-  const parsed = Number.parseInt(value ?? "", 10);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 function isAbortError(error: unknown): error is Error {
@@ -300,29 +317,85 @@ async function downloadProviderImageUrl(url: string, signal?: AbortSignal): Prom
     return dataUrlToBase64(url);
   }
 
-  const response = await fetch(parsedUrl, { signal });
-  if (!response.ok) {
-    throw new ProviderError("upstream_failure", "OpenAI 图像 URL 下载失败。", providerHttpStatus(response.status));
+  const timeout = AbortSignal.timeout(PROVIDER_IMAGE_DOWNLOAD_TIMEOUT_MS);
+  let bytes: Buffer;
+  try {
+    const response = await fetch(parsedUrl, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new ProviderError("upstream_failure", "OpenAI 图像 URL 下载失败。", providerHttpStatus(response.status));
+    }
+
+    if (!isProviderImageContentType(response.headers.get("content-type"))) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new ProviderError("unsupported_provider_behavior", "OpenAI 图像 URL 返回的内容不是图片。", 502);
+    }
+
+    const contentLength = parseContentLength(response.headers.get("content-length"));
+    if (contentLength !== undefined && contentLength > MAX_PROVIDER_IMAGE_BYTES) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new ProviderError("unsupported_provider_behavior", "OpenAI 图像 URL 返回的文件过大。", 502);
+    }
+
+    bytes = await readProviderImageBody(response, MAX_PROVIDER_IMAGE_BYTES);
+  } catch (error) {
+    throw toDownloadError(error, signal);
   }
 
-  if (!isProviderImageContentType(response.headers.get("content-type"))) {
-    throw new ProviderError("unsupported_provider_behavior", "OpenAI 图像 URL 返回的内容不是图片。", 502);
-  }
-
-  const contentLength = parseContentLength(response.headers.get("content-length"));
-  if (contentLength !== undefined && contentLength > MAX_PROVIDER_IMAGE_BYTES) {
-    throw new ProviderError("unsupported_provider_behavior", "OpenAI 图像 URL 返回的文件过大。", 502);
-  }
-
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length > MAX_PROVIDER_IMAGE_BYTES) {
-    throw new ProviderError("unsupported_provider_behavior", "OpenAI 图像 URL 返回的文件过大。", 502);
-  }
   if (!isProviderImageBytes(bytes)) {
     throw new ProviderError("unsupported_provider_behavior", "OpenAI 图像 URL 返回的内容不是可识别的图片。", 502);
   }
 
   return bytes.toString("base64");
+}
+
+/** Streams the body so a response larger than `maxBytes` is cancelled as soon as the limit is crossed. */
+async function readProviderImageBody(response: Response, maxBytes: number): Promise<Buffer> {
+  if (!response.body) {
+    return Buffer.alloc(0);
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new ProviderError("unsupported_provider_behavior", "OpenAI 图像 URL 返回的文件过大。", 502);
+      }
+
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return Buffer.concat(chunks);
+}
+
+function toDownloadError(error: unknown, signal: AbortSignal | undefined): unknown {
+  // A caller abort must stay an AbortError so generation is reported as cancelled, not failed.
+  if (isAbortError(error) || signal?.aborted) {
+    return error;
+  }
+
+  if (error instanceof ProviderError) {
+    return error;
+  }
+
+  if (error instanceof Error && error.name === "TimeoutError") {
+    return new ProviderError("upstream_failure", "OpenAI 图像 URL 下载超时。", 504);
+  }
+
+  return new ProviderError("upstream_failure", "OpenAI 图像 URL 下载失败。", 502);
 }
 
 function parseProviderImageUrl(url: string): URL | undefined {
@@ -399,6 +472,20 @@ async function dataUrlToFile(input: ReferenceImageInput): Promise<File> {
   const extension = normalizedMimeType === "image/jpeg" ? "jpg" : normalizedMimeType.split("/")[1] || "png";
   const fileName = sanitizeFileName(input.fileName) ?? `reference.${extension}`;
   return toFile(bytes, fileName, { type: normalizedMimeType });
+}
+
+async function maskDataUrlToFile(maskDataUrl: string): Promise<File> {
+  const match = /^data:image\/png;base64,(.+)$/iu.exec(maskDataUrl);
+  if (!match) {
+    throw new ProviderError("unsupported_provider_behavior", "遮罩必须是 PNG 格式的图片。", 400);
+  }
+
+  const bytes = Buffer.from(match[1], "base64");
+  if (bytes.length === 0 || bytes.length > MAX_REFERENCE_IMAGE_BYTES) {
+    throw new ProviderError("unsupported_provider_behavior", "遮罩不能超过 50MB。", 400);
+  }
+
+  return toFile(bytes, "mask.png", { type: "image/png" });
 }
 
 function sanitizeFileName(fileName: string | undefined): string | undefined {

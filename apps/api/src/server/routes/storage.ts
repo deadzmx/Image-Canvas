@@ -10,7 +10,7 @@ export function registerStorageRoutes(app: Hono): void {
   app.put("/api/storage/config", async (c) => {
     const payload = await readJson(c.req.raw);
     if (!payload.ok) {
-      return c.json(payload.error, 400);
+      return c.json(payload.error, payload.status ?? 400);
     }
 
     const parsed = parseStorageConfigPayload(payload.value);
@@ -28,7 +28,7 @@ export function registerStorageRoutes(app: Hono): void {
   app.post("/api/storage/config/test", async (c) => {
     const payload = await readJson(c.req.raw);
     if (!payload.ok) {
-      return c.json(payload.error, 400);
+      return c.json(payload.error, payload.status ?? 400);
     }
 
     const parsed = parseStorageConfigPayload(payload.value);

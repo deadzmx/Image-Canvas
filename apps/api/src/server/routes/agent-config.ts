@@ -10,7 +10,7 @@ export function registerAgentConfigRoutes(app: Hono): void {
   app.put("/api/agent-config", async (c) => {
     const payload = await readJson(c.req.raw);
     if (!payload.ok) {
-      return c.json(payload.error, 400);
+      return c.json(payload.error, payload.status ?? 400);
     }
 
     const parsed = parseAgentLlmConfigPayload(payload.value);

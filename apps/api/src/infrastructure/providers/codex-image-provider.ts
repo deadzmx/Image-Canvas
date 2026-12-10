@@ -7,6 +7,7 @@ import type {
 } from "./image-provider.js";
 import { ProviderError, getConfiguredImageModel } from "./image-provider.js";
 import type { ReferenceImageInput } from "../../domain/contracts.js";
+import { parseEnvTimeoutMs } from "../runtime.js";
 
 const DEFAULT_CODEX_IMAGE_TIMEOUT_MS = 20 * 60 * 1000;
 const DEFAULT_CODEX_RESPONSES_MODEL = "gpt-5.5";
@@ -25,6 +26,11 @@ export interface CodexImageProviderConfig {
 
 type ResponsesImageInput = ImageProviderInput | EditImageProviderInput;
 
+/** Mask for the first `input_image`, as defined by the Responses API `image_generation` tool. */
+interface ResponsesImageMask {
+  image_url: string;
+}
+
 interface ResponsesImageTool {
   type: "image_generation";
   model: string;
@@ -32,6 +38,8 @@ interface ResponsesImageTool {
   size: string;
   quality: string;
   output_format: string;
+  background?: "transparent";
+  input_image_mask?: ResponsesImageMask;
 }
 
 export interface CodexResponsesRequestBodyOptions {
@@ -40,8 +48,7 @@ export interface CodexResponsesRequestBodyOptions {
 }
 
 export function getCodexImageProviderTimeoutMs(): number {
-  const parsed = Number.parseInt(process.env.CODEX_IMAGE_TIMEOUT_MS ?? "", 10);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_CODEX_IMAGE_TIMEOUT_MS;
+  return parseEnvTimeoutMs(process.env.CODEX_IMAGE_TIMEOUT_MS, DEFAULT_CODEX_IMAGE_TIMEOUT_MS);
 }
 
 export function getCodexResponsesModel(): string {
@@ -63,7 +70,12 @@ export function createCodexResponsesRequestBody(
     action: "referenceImages" in input ? "edit" : "generate",
     size: input.sizeApiValue,
     quality: input.quality,
-    output_format: input.outputFormat
+    output_format: input.outputFormat,
+    ...(input.transparentBackground ? { background: "transparent" as const } : {}),
+    // The mask belongs to the first reference image, so it is only meaningful for edits.
+    ...("maskDataUrl" in input && input.maskDataUrl
+      ? { input_image_mask: { image_url: normalizeReferenceImageDataUrl({ dataUrl: input.maskDataUrl }) } }
+      : {})
   };
 
   return {

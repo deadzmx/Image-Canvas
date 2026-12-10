@@ -21,6 +21,7 @@ import {
   type OpenAIImageProviderConfig
 } from "../../infrastructure/providers/image-provider.js";
 import { codexOAuthTokens, providerConfigs } from "../../infrastructure/schema.js";
+import { MAX_TIMEOUT_MS } from "../../infrastructure/runtime.js";
 
 const ACTIVE_PROVIDER_CONFIG_ID = "active";
 const CODEX_TOKEN_ROW_ID = "default";
@@ -252,8 +253,8 @@ function requiredPositiveInteger(value: number | undefined, label: string): numb
     return null;
   }
 
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new Error(`${label} must be a positive integer.`);
+  if (!Number.isInteger(value) || value <= 0 || value > MAX_TIMEOUT_MS) {
+    throw new Error(`${label} must be a positive integer no greater than ${MAX_TIMEOUT_MS} milliseconds.`);
   }
 
   return value;
@@ -337,7 +338,8 @@ function trimToNull(value: string | undefined): string | null {
 }
 
 function validTimeoutMs(value: number | null | undefined): number | undefined {
-  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+  // Values saved before the upper bound existed are clamped instead of failing the provider source.
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? Math.min(value, MAX_TIMEOUT_MS) : undefined;
 }
 
 function isDefined<T>(value: T | undefined): value is T {

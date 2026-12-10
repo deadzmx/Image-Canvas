@@ -10,7 +10,7 @@ export function registerProviderConfigRoutes(app: Hono): void {
   app.put("/api/provider-config", async (c) => {
     const payload = await readJson(c.req.raw);
     if (!payload.ok) {
-      return c.json(payload.error, 400);
+      return c.json(payload.error, payload.status ?? 400);
     }
 
     const parsed = parseProviderConfigPayload(payload.value);

@@ -23,7 +23,7 @@ export function registerAuthRoutes(app: Hono): void {
   app.post("/api/auth/codex/device/poll", async (c) => {
     const payload = await readJson(c.req.raw);
     if (!payload.ok) {
-      return c.json(payload.error, 400);
+      return c.json(payload.error, payload.status ?? 400);
     }
 
     const parsed = parseCodexPollPayload(payload.value);

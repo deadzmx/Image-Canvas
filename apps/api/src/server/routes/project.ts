@@ -1,9 +1,11 @@
 import type { Hono } from "hono";
 import {
   getProjectState,
+  ProjectSnapshotConflictError,
   ProjectSnapshotOverwriteRejectedError,
   ProjectStoreUnavailableError,
-  saveProjectSnapshot
+  saveProjectSnapshot,
+  saveProjectSnapshotTimestamp
 } from "../../domain/project/project-store.js";
 import { errorResponse } from "../http/errors.js";
 import { readJson } from "../http/json.js";
@@ -32,7 +34,7 @@ export function registerProjectRoutes(app: Hono): void {
     const payload = await readJson(c.req.raw);
     if (!payload.ok) {
       logProjectSaveRejected(payload.error, c.req.raw);
-      return c.json(payload.error, 400);
+      return c.json(payload.error, payload.status ?? 400);
     }
 
     const parsed = parseProjectPayload(payload.value);
@@ -42,8 +44,28 @@ export function registerProjectRoutes(app: Hono): void {
     }
 
     try {
-      return c.json(saveProjectSnapshot(parsed.value));
+      if (c.req.header("x-project-save-light") === "1") {
+        const updatedAt = saveProjectSnapshotTimestamp(parsed.value);
+        return c.json({ updatedAt }, 200, {
+          "X-Project-Updated-At": updatedAt
+        });
+      }
+
+      const state = saveProjectSnapshot(parsed.value);
+      return c.json(state, 200, {
+        "X-Project-Updated-At": state.updatedAt
+      });
     } catch (error) {
+      if (error instanceof ProjectSnapshotConflictError) {
+        return c.json(
+          errorResponse(
+            error.code,
+            "The project was updated by another tab. Reload the project before saving again."
+          ),
+          409
+        );
+      }
+
       if (error instanceof ProjectSnapshotOverwriteRejectedError) {
         return c.json(
           errorResponse(

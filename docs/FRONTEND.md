@@ -46,10 +46,14 @@ Use this document for work in `apps/web`, especially React, Vite, tldraw shapes,
 
 ## tldraw
 
+- The tldraw runtime (`Tldraw`, shape utils, overlays, theme sync) lives in the lazy `CanvasStage` module. `CanvasApp` may import tldraw types only; do not add runtime tldraw imports back to the main shell or the initial bundle grows by ~1.6 MB.
+- `CanvasStage` is mounted on the first `/canvas` visit and stays mounted (hidden) on other routes so generation, Agent runs, editor selection, and zoom state survive route changes.
+- Pure shape helpers and snapshot normalizers live in tldraw-free model modules (`AgentPlanNodeModel`, `GenerationPlaceholderModel`). Keep them free of runtime tldraw imports.
 - Custom shape utilities must keep props serializable and compatible with saved project snapshots.
 - Plan nodes and placeholder nodes should remain inspectable on the canvas, not hidden scratch state.
 - When adding canvas assets, keep asset IDs, metadata URLs, preview URLs, and download URLs consistent with API routes.
 - Do not break snapshot restore. Test save and reload behavior when changing shape props or project state.
+- `tldraw/tldraw.css` is still imported globally in `main.tsx`; moving it into the lazy stage must preserve style order and canvas overlay styling.
 
 ## Browser Verification
 

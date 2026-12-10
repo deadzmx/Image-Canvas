@@ -123,8 +123,9 @@ Stores local Agent conversation history and resumable context snapshots.
 | `title` | text | Required conversation title shown in history. |
 | `messages_json` | text | Required serialized Agent transcript and optional benchmark trace payload. |
 | `context_json` | text | Required serialized resumable Agent context. |
+| `revision` | integer | Non-negative transcript revision for multi-tab optimistic concurrency; context-only writes do not increment it. |
 | `created_at` | text | Required ISO timestamp. |
-| `updated_at` | text | Required ISO timestamp; indexed for latest-first history. |
+| `updated_at` | text | Required ISO timestamp; indexed with `id` for stable latest-first history pagination. |
 
 ## `codex_oauth_tokens`
 
@@ -164,6 +165,12 @@ Stores one generation request and its overall status.
 | `status` | text | Required generation status. |
 | `error` | text | Optional generation error. |
 | `reference_asset_id` | text | Optional legacy reference to `assets.id`. |
+| `mask_asset_id` | text | Optional reference to the normalized PNG mask stored in `assets.id`. |
+| `mask_used` | integer | Optional flag: 1 when the edit used a mask; NULL or 0 means no mask. |
+| `transparent_background` | integer | Optional flag: 1 when the request asked for a transparent background; NULL or 0 means opaque/default. |
+| `agent_plan_id` | text | Optional Agent plan ID used as the Gallery batch key. |
+| `agent_run_id` | text | Optional Agent run ID for diagnostics. |
+| `agent_job_id` | text | Optional Agent job ID for diagnostics. |
 | `created_at` | text | Required ISO timestamp. |
 
 ## `generation_outputs`
@@ -177,7 +184,7 @@ Stores individual output status and asset linkage for a generation.
 | `status` | text | Required output status. |
 | `asset_id` | text | Optional reference to `assets.id`. |
 | `error` | text | Optional output error. |
-| `created_at` | text | Required ISO timestamp. |
+| `created_at` | text | Required ISO timestamp; combined with `status` and `id` in the Gallery pagination index. |
 
 ## `generation_reference_assets`
 
@@ -190,11 +197,56 @@ Stores multiple reference assets used by one generation.
 | `position` | integer | Required reference ordering. |
 | `created_at` | text | Required ISO timestamp. |
 
+## `gallery_item_meta`
+
+Stores user-managed Gallery metadata and soft-deletion state for one output.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `output_id` | text | Primary key; references `generation_outputs.id` with cascade delete. |
+| `title` | text | Optional user title. |
+| `notes` | text | Optional user notes. |
+| `favorite` | integer | Required boolean store; indexed with `deleted_at`. |
+| `deleted_at` | text | Optional ISO timestamp; set while the item is in the 30-day Gallery trash. |
+| `created_at` | text | Required ISO timestamp. |
+| `updated_at` | text | Required ISO timestamp. |
+
+## `gallery_tags` / `gallery_item_tags`
+
+Normalized user tags and their many-to-many relation to Gallery outputs.
+
+| Table | Column | Notes |
+| --- | --- | --- |
+| `gallery_tags` | `id` | Primary key. |
+| `gallery_tags` | `name` | Required, case-insensitive unique index. |
+| `gallery_tags` | `created_at` | Required ISO timestamp. |
+| `gallery_item_tags` | `output_id` | References `generation_outputs.id`; cascades on delete. |
+| `gallery_item_tags` | `tag_id` | References `gallery_tags.id`; cascades on delete. |
+
+The `gallery_item_tags` primary key is `(output_id, tag_id)`.
+
+## `gallery_collections` / `gallery_collection_items`
+
+User collections and their many-to-many relation to Gallery outputs.
+
+| Table | Column | Notes |
+| --- | --- | --- |
+| `gallery_collections` | `id` | Primary key. |
+| `gallery_collections` | `name` | Required, case-insensitive unique index. |
+| `gallery_collections` | `created_at` | Required ISO timestamp. |
+| `gallery_collections` | `updated_at` | Required ISO timestamp. |
+| `gallery_collection_items` | `collection_id` | References `gallery_collections.id`; cascades on delete. |
+| `gallery_collection_items` | `output_id` | References `generation_outputs.id`; cascades on delete. |
+| `gallery_collection_items` | `added_at` | Required ISO timestamp. |
+
+The `gallery_collection_items` primary key is `(collection_id, output_id)`.
+
 ## Relations
 
 - `generation_records` has many `generation_outputs`.
 - `generation_records` has many `generation_reference_assets`.
 - `generation_records.reference_asset_id` optionally references `assets.id`.
+- `generation_records.mask_asset_id` optionally references the stored mask in `assets.id`.
 - `generation_outputs.generation_id` references `generation_records.id` with cascade delete.
 - `generation_outputs.asset_id` optionally references `assets.id`.
 - `generation_reference_assets.generation_id` references `generation_records.id` with cascade delete.

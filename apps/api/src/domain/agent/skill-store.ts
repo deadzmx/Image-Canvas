@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { asc, desc, eq, ne } from "drizzle-orm";
-import { strFromU8, unzipSync } from "fflate";
+import { strFromU8, Unzip, UnzipInflate } from "fflate";
 import {
   createCorePlanningSkill,
   createEcommercePlanningSkill,
@@ -26,6 +26,7 @@ const MAX_SKILL_TOTAL_TEXT_BYTES = 768 * 1024;
 const MAX_SKILL_FILE_TEXT_BYTES = 256 * 1024;
 const MAX_SKILL_FILES = 64;
 const SKILL_MARKDOWN_FILE = "SKILL.md";
+const SKILL_ZIP_CHUNK_BYTES = 4096;
 
 type AgentSkillRow = typeof agentSkills.$inferSelect;
 type SkillFiles = Record<string, string>;
@@ -194,7 +195,15 @@ export function resolveAvailablePlanningSkillLoadout(): PlanningSkillLoadout {
   return { skills };
 }
 
+let builtInSkillsEnsured = false;
+
 export function ensureBuiltInAgentSkills(): void {
+  // Built-in definitions only change with a process restart (or HMR), so do not run an UPDATE
+  // for every planning request.
+  if (builtInSkillsEnsured) {
+    return;
+  }
+
   for (const definition of builtInSkillDefinitions()) {
     const existing = db.select().from(agentSkills).where(eq(agentSkills.slug, definition.slug)).get();
     if (!existing) {
@@ -204,17 +213,28 @@ export function ensureBuiltInAgentSkills(): void {
 
     const isRequired = definition.required ? 1 : 0;
     const shouldForceEnabled = definition.required && existing.enabled !== 1;
+    // Built-in skills are read-only, so a version bump can safely replace their files. User
+    // choices such as enabled/triggerMode are preserved.
+    const shouldRefreshContent = definition.version !== undefined && existing.version !== definition.version;
     db.update(agentSkills)
       .set({
         builtIn: 1,
         required: isRequired,
         enabled: shouldForceEnabled ? 1 : existing.enabled,
         triggerMode: definition.required ? "always" : existing.triggerMode,
+        ...(shouldRefreshContent
+          ? {
+              version: definition.version,
+              filesJson: JSON.stringify(definition.files)
+            }
+          : {}),
         updatedAt: existing.updatedAt
       })
       .where(eq(agentSkills.id, existing.id))
       .run();
   }
+
+  builtInSkillsEnsured = true;
 }
 
 function builtInSkillDefinitions(): BuiltInAgentSkillDefinition[] {
@@ -356,8 +376,12 @@ function normalizeSkillFiles(files: SkillFiles | undefined): SkillFiles {
       throw new AgentSkillError("agent_skill_invalid_file", "Agent skill file content must be text.");
     }
 
-    const contentBytes = Buffer.byteLength(rawContent, "utf8");
-    if (contentBytes > MAX_SKILL_FILE_TEXT_BYTES || !isTextContent(rawContent)) {
+    // DeepAgents requires the YAML frontmatter to start at the first character. Imported
+    // markdown frequently starts with a blank line or a BOM, which silently disables the skill.
+    const content =
+      path === SKILL_MARKDOWN_FILE ? rawContent.replace(/^\uFEFF?\s+/u, "") : rawContent;
+    const contentBytes = Buffer.byteLength(content, "utf8");
+    if (contentBytes > MAX_SKILL_FILE_TEXT_BYTES || !isTextContent(content)) {
       throw new AgentSkillError("agent_skill_invalid_file", "Agent skill files must be readable text and under the size limit.");
     }
 
@@ -366,7 +390,7 @@ function normalizeSkillFiles(files: SkillFiles | undefined): SkillFiles {
       throw new AgentSkillError("agent_skill_invalid_file", "Agent skill files are too large.");
     }
 
-    normalized[path] = rawContent;
+    normalized[path] = content;
   }
 
   if (!normalized[SKILL_MARKDOWN_FILE]?.trim()) {
@@ -390,39 +414,156 @@ function parseMarkdownSkillUpload(input: ImportUploadInput): { files: SkillFiles
 }
 
 function parseZipSkillUpload(input: ImportUploadInput): { files: SkillFiles } {
-  let entries: Record<string, Uint8Array>;
-  try {
-    entries = unzipSync(input.bytes);
-  } catch {
+  // The archive itself is bounded by MAX_SKILL_UPLOAD_BYTES, but its decompressed size is not.
+  // Entries are inflated in small chunks and the import aborts as soon as a file or the running
+  // total crosses its limit, so a high-ratio archive cannot exhaust memory.
+  if (!hasZipEndOfCentralDirectory(input.bytes)) {
     throw new AgentSkillError("agent_skill_import_failed", "Agent skill zip could not be read.");
   }
 
-  const fileEntries = Object.entries(entries).filter(([path]) => !path.endsWith("/"));
-  const skillMarkdownEntries = fileEntries.filter(([path]) => normalizeZipPath(path).endsWith(`/${SKILL_MARKDOWN_FILE}`) || normalizeZipPath(path) === SKILL_MARKDOWN_FILE);
+  const entries = readZipEntryNames(input.bytes);
+  const skillMarkdownEntries = entries.filter((path) => path.endsWith(`/${SKILL_MARKDOWN_FILE}`) || path === SKILL_MARKDOWN_FILE);
   if (skillMarkdownEntries.length !== 1) {
     throw new AgentSkillError("agent_skill_import_failed", "Agent skill zip must include exactly one SKILL.md.");
   }
 
-  const skillPath = normalizeZipPath(skillMarkdownEntries[0]?.[0] ?? "");
+  const skillPath = skillMarkdownEntries[0] ?? "";
   const basePrefix = skillPath === SKILL_MARKDOWN_FILE ? "" : skillPath.slice(0, -SKILL_MARKDOWN_FILE.length);
+  const relevantPaths = new Set(
+    entries.filter((path) => {
+      if (basePrefix && !path.startsWith(basePrefix)) {
+        return false;
+      }
+
+      const relativePath = basePrefix ? path.slice(basePrefix.length) : path;
+      return relativePath === SKILL_MARKDOWN_FILE || relativePath.startsWith("references/");
+    })
+  );
+
   const files: SkillFiles = {};
-  for (const [rawPath, bytes] of fileEntries) {
-    const normalizedPath = normalizeZipPath(rawPath);
-    if (basePrefix && !normalizedPath.startsWith(basePrefix)) {
-      continue;
-    }
-
-    const relativePath = basePrefix ? normalizedPath.slice(basePrefix.length) : normalizedPath;
-    if (!relativePath || (relativePath !== SKILL_MARKDOWN_FILE && !relativePath.startsWith("references/"))) {
-      continue;
-    }
-
-    files[relativePath] = decodeSkillText(bytes);
+  const texts = readZipEntryTexts(input.bytes, [...relevantPaths]);
+  for (const [path, text] of texts) {
+    files[path === SKILL_MARKDOWN_FILE ? SKILL_MARKDOWN_FILE : path.slice(basePrefix.length)] = text;
   }
 
   return {
     files: normalizeSkillFiles(files)
   };
+}
+
+// Lists file entries without inflating any of them. Every path is validated so a bundle that
+// tries to escape its folder is rejected before anything is decompressed.
+function readZipEntryNames(bytes: Uint8Array): string[] {
+  const names = new Set<string>();
+  const unzip = new Unzip((file) => {
+    if (!file.name.endsWith("/")) {
+      names.add(normalizeZipPath(file.name));
+    }
+  });
+
+  try {
+    pushZipChunks(unzip, bytes);
+  } catch (error) {
+    throw toZipReadError(error);
+  }
+
+  return [...names];
+}
+
+// Inflates only the requested entries. Sizes are checked both from the declared entry size and
+// from the bytes actually produced, because an archive may omit or lie about the declared size.
+function readZipEntryTexts(bytes: Uint8Array, entryPaths: string[]): Map<string, string> {
+  const wanted = new Set(entryPaths);
+  const texts = new Map<string, string>();
+  const chunks = new Map<string, Uint8Array[]>();
+  let totalBytes = 0;
+  const unzip = new Unzip((file) => {
+    if (file.name.endsWith("/")) {
+      return;
+    }
+
+    const path = normalizeZipPath(file.name);
+    // Skipped entries are never started, so fflate does not inflate them. Duplicate names keep
+    // the first copy, matching the previous whole-archive reader.
+    if (!wanted.has(path) || chunks.has(path)) {
+      return;
+    }
+
+    let entryBytes = 0;
+    if ((file.originalSize ?? 0) > MAX_SKILL_FILE_TEXT_BYTES) {
+      throw new AgentSkillError("agent_skill_invalid_file", "Agent skill file is too large.");
+    }
+
+    file.ondata = (error, chunk, _final) => {
+      if (error) {
+        throw toZipReadError(error);
+      }
+
+      entryBytes += chunk.byteLength;
+      totalBytes += chunk.byteLength;
+      if (entryBytes > MAX_SKILL_FILE_TEXT_BYTES) {
+        throw new AgentSkillError("agent_skill_invalid_file", "Agent skill file is too large.");
+      }
+
+      if (totalBytes > MAX_SKILL_TOTAL_TEXT_BYTES) {
+        throw new AgentSkillError("agent_skill_invalid_file", "Agent skill files are too large.");
+      }
+
+      (chunks.get(path) ?? []).push(chunk);
+    };
+    chunks.set(path, []);
+    file.start();
+  });
+  unzip.register(UnzipInflate);
+
+  try {
+    pushZipChunks(unzip, bytes);
+  } catch (error) {
+    throw toZipReadError(error);
+  }
+
+  for (const path of wanted) {
+    texts.set(path, decodeSkillText(concatBytes(chunks.get(path) ?? [])));
+  }
+
+  return texts;
+}
+
+function toZipReadError(error: unknown): AgentSkillError {
+  return error instanceof AgentSkillError ? error : new AgentSkillError("agent_skill_import_failed", "Agent skill zip could not be read.");
+}
+
+function pushZipChunks(unzip: Unzip, bytes: Uint8Array): void {
+  // Inflate expands everything it is given in one call, so small input chunks keep each
+  // decompressed burst bounded even for an archive that lies about its declared sizes.
+  for (let offset = 0; offset < bytes.byteLength; offset += SKILL_ZIP_CHUNK_BYTES) {
+    const end = Math.min(offset + SKILL_ZIP_CHUNK_BYTES, bytes.byteLength);
+    unzip.push(bytes.subarray(offset, end), end === bytes.byteLength);
+  }
+}
+
+function concatBytes(chunks: Uint8Array[]): Uint8Array {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const joined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    joined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return joined;
+}
+
+function hasZipEndOfCentralDirectory(bytes: Uint8Array): boolean {
+  const signature = [0x50, 0x4b, 0x05, 0x06];
+  const start = Math.max(0, bytes.byteLength - 65_558);
+  for (let offset = bytes.byteLength - 4; offset >= start; offset -= 1) {
+    if (signature.every((byte, index) => bytes[offset + index] === byte)) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function decodeSkillText(bytes: Uint8Array): string {
@@ -659,7 +800,7 @@ function isZipUpload(input: ImportUploadInput): boolean {
 }
 
 function parseSkillMarkdownMetadata(content: string): ParsedSkillMarkdownMetadata {
-  const match = /^---\s*\r?\n(?<frontmatter>[\s\S]*?)\r?\n---/u.exec(content);
+  const match = /^\uFEFF?\s*---\s*\r?\n(?<frontmatter>[\s\S]*?)\r?\n---/u.exec(content);
   const frontmatter = match?.groups?.frontmatter;
   if (!frontmatter) {
     return {};

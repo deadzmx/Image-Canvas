@@ -3,7 +3,7 @@
 @tailwind utilities;
 
 :root {
-  --ai-panel-width: clamp(380px, 28vw, 440px);
+  --ai-panel-width: 350px;
   --app-nav-height: 3.75rem;
   --brand-blue: #c65f32;
   --brand-blue-dark: #7e321a;

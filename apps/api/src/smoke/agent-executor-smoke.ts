@@ -12,16 +12,21 @@ process.env.SQLITE_LOCKING_MODE = "EXCLUSIVE";
 
 mkdirSync(dataDir, { recursive: true });
 
+let executeGenerationPlan: typeof import("../domain/agent/executor.js").executeGenerationPlan;
+let isExecutableGenerationPlan: typeof import("../domain/agent/executor.js").isExecutableGenerationPlan;
+
 const tinyPngBase64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
 
 async function main(): Promise<void> {
   try {
-    const [{ executeGenerationPlan, isExecutableGenerationPlan }, { closeDatabase }, imageGeneration] = await Promise.all([
+    const [executorModule, { closeDatabase }, imageGeneration] = await Promise.all([
       import("../domain/agent/executor.js"),
       import("../infrastructure/database.js"),
       import("../domain/generation/image-generation.js")
     ]);
+    executeGenerationPlan = executorModule.executeGenerationPlan;
+    isExecutableGenerationPlan = executorModule.isExecutableGenerationPlan;
 
     try {
       const successProvider = new FakeImageProvider();
@@ -156,6 +161,75 @@ async function main(): Promise<void> {
       expect(retryProvider.generateCalls === 0, "retry keeps succeeded upstream anchor");
       expect(retryProvider.editCalls === 1, "retry reruns failed downstream job");
 
+      const partialProvider = new FakeImageProvider({ failFirstGenerateCall: true });
+      const partialPlan = planFixture("plan-partial", [
+        jobFixture({ id: "partial_batch", count: 2, prompt: "Create two images, one may fail." })
+      ]);
+      const partial = await executeGenerationPlan({
+        plan: partialPlan,
+        selectedReferences: [],
+        mode: "execute",
+        provider: partialProvider,
+        requestId: "smoke-partial",
+        runId: "run-partial",
+        signal: new AbortController().signal,
+        isRunActive: () => true,
+        sendEvent: () => undefined
+      });
+      const partialJob = partial.plan.jobs[0];
+      expect(partial.status === "partial", "a partially successful batch reports partial");
+      expect(partialProvider.generateCalls === 2, "partial batch calls the provider once per requested image");
+      expect(
+        partialJob?.outputs.filter((output) => output.status === "succeeded" && output.asset).length === 1,
+        "partial batch keeps the successful image"
+      );
+      expect(Boolean(partialJob?.error), "partial batch keeps a retryable warning");
+
+      const partialRetryProvider = new FakeImageProvider();
+      const partialRetry = await executeGenerationPlan({
+        plan: partial.plan,
+        selectedReferences: [],
+        mode: "retry_failed",
+        provider: partialRetryProvider,
+        requestId: "smoke-partial-retry",
+        runId: "run-partial-retry",
+        signal: new AbortController().signal,
+        isRunActive: () => true,
+        sendEvent: () => undefined
+      });
+      const partialRetryJob = partialRetry.plan.jobs[0];
+      expect(partialRetry.status === "succeeded", "retrying a partial job can complete the plan");
+      expect(partialRetryProvider.generateCalls === 1, "partial retry only requests the missing image");
+      expect(
+        partialRetryJob?.outputs.filter((output) => output.status === "succeeded" && output.asset).length === 2,
+        "partial retry keeps the old success and adds the missing image"
+      );
+
+      const partialWithoutErrorPlan = clonePlan(partial.plan);
+      const partialWithoutErrorJob = partialWithoutErrorPlan.jobs[0];
+      expect(partialWithoutErrorJob, "partial fixture includes its batch job");
+      partialWithoutErrorJob.error = undefined;
+      const partialWithoutErrorProvider = new FakeImageProvider();
+      const partialWithoutErrorRetry = await executeGenerationPlan({
+        plan: partialWithoutErrorPlan,
+        selectedReferences: [],
+        mode: "retry_failed",
+        provider: partialWithoutErrorProvider,
+        requestId: "smoke-partial-missing-without-error",
+        runId: "run-partial-missing-without-error",
+        signal: new AbortController().signal,
+        isRunActive: () => true,
+        sendEvent: () => undefined
+      });
+      expect(
+        partialWithoutErrorRetry.status === "succeeded",
+        "retry fills missing slots even when the partial job has no error string"
+      );
+      expect(
+        partialWithoutErrorProvider.generateCalls === 1,
+        "retry without an error string still only requests the missing image"
+      );
+
       await smokeManualGenerationRecords(imageGeneration);
 
       const failedProvider = new FakeImageProvider({ failGenerate: true });
@@ -172,6 +246,11 @@ async function main(): Promise<void> {
       });
       expect(blocked.status === "failed", "failed upstream plan reports failed");
       expect(blocked.plan.jobs.find((job) => job.id === "final_scene")?.status === "blocked", "downstream job is blocked");
+
+      await smokeCascadingBlockedJobs();
+      await smokeCyclicDependenciesAreBlocked();
+      await smokeExecutablePlanValidation();
+      await smokeCancelledRunEmitsNoFailureEvents();
     } finally {
       closeDatabase();
     }
@@ -182,16 +261,200 @@ async function main(): Promise<void> {
   }
 }
 
+async function smokeCascadingBlockedJobs(): Promise<void> {
+  const chainPlan = planFixture("plan-cascade", [
+    jobFixture({ id: "anchor_a", role: "character_anchor", prompt: "Create one anchor." }),
+    // The dependent job is listed before its own upstream job, so blocking needs more than one pass.
+    jobFixture({
+      id: "scene_c",
+      prompt: "Create one scene from scene_b.",
+      references: [{ kind: "generated_output", usage: "character", jobId: "scene_b" }]
+    }),
+    jobFixture({
+      id: "scene_b",
+      prompt: "Create one scene from anchor_a.",
+      references: [{ kind: "generated_output", usage: "character", jobId: "anchor_a" }]
+    })
+  ], [
+    { fromJobId: "anchor_a", toJobId: "scene_b" },
+    { fromJobId: "scene_b", toJobId: "scene_c" }
+  ]);
+  const provider = new FakeImageProvider({ failGenerate: true });
+  const cascadeRun = executeGenerationPlan({
+    plan: chainPlan,
+    selectedReferences: [],
+    mode: "execute",
+    provider,
+    requestId: "smoke-cascade",
+    runId: "run-cascade",
+    signal: new AbortController().signal,
+    isRunActive: () => true,
+    sendEvent: () => undefined
+  });
+  const cascadeResult = await cascadeRun;
+  {
+    expect(cascadeResult.status === "failed", "cascading failure reports failed");
+    const statusOf = (jobId: string): string | undefined => cascadeResult.plan.jobs.find((job) => job.id === jobId)?.status;
+    expect(statusOf("anchor_a") === "failed", "cascading failure keeps the failed upstream job failed");
+    expect(statusOf("scene_b") === "blocked", "direct dependent of a failed job is blocked");
+    expect(statusOf("scene_c") === "blocked", "transitive dependent is blocked even when listed before its upstream job");
+    expect(!cascadeResult.plan.jobs.some((job) => job.status === "queued"), "no job is left waiting forever");
+  }
+}
+
+async function smokeCyclicDependenciesAreBlocked(): Promise<void> {
+  const cyclicPlan = planFixture("plan-cycle", [
+    jobFixture({ id: "cycle_a", prompt: "Create one image." }),
+    jobFixture({ id: "cycle_b", prompt: "Create one image." })
+  ], [
+    { fromJobId: "cycle_a", toJobId: "cycle_b" },
+    { fromJobId: "cycle_b", toJobId: "cycle_a" }
+  ]);
+  const provider = new FakeImageProvider();
+  const cyclicRun = executeGenerationPlan({
+    plan: cyclicPlan,
+    selectedReferences: [],
+    mode: "execute",
+    provider,
+    requestId: "smoke-cycle",
+    runId: "run-cycle",
+    signal: new AbortController().signal,
+    isRunActive: () => true,
+    sendEvent: () => undefined
+  });
+  const cyclicResult = await cyclicRun;
+  {
+    expect(cyclicResult.status === "failed", "cyclic plan reports failed instead of succeeded");
+    expect(cyclicResult.plan.jobs.every((job) => job.status === "blocked"), "jobs in a dependency cycle are blocked");
+    expect(provider.generateCalls === 0, "cyclic plan never calls the provider");
+  }
+}
+
+async function smokeExecutablePlanValidation(): Promise<void> {
+  const valid = planFixture();
+  expect(isExecutableGenerationPlan(valid), "well-formed plan is executable");
+  expect(isExecutableGenerationPlan(planFixture("plan-ok", [jobFixture({ id: "a" }), jobFixture({ id: "b" })])), "distinct job ids are executable");
+  expect(!isExecutableGenerationPlan(planFixture("plan-empty", [], [])), "plan without jobs is not executable");
+  expect(
+    !isExecutableGenerationPlan(planFixture("plan-dup", [jobFixture({ id: "same" }), jobFixture({ id: "same" })])),
+    "duplicate job ids are not executable"
+  );
+  expect(
+    !isExecutableGenerationPlan(planFixture("plan-edge", [jobFixture()], [{ fromJobId: "final_image", toJobId: "missing_job" }])),
+    "edge to an unknown job is not executable"
+  );
+  expect(
+    !isExecutableGenerationPlan(planFixture("plan-edge", [jobFixture()], [{ fromJobId: "missing_job", toJobId: "final_image" }])),
+    "edge from an unknown job is not executable"
+  );
+  expect(
+    !isExecutableGenerationPlan(
+      planFixture("plan-ref", [
+        jobFixture({ references: [{ kind: "generated_output", usage: "style", jobId: "missing_job" }] })
+      ])
+    ),
+    "generated-output reference to an unknown job is not executable"
+  );
+  expect(
+    !isExecutableGenerationPlan(planFixture("plan-self", [jobFixture({ references: [{ kind: "generated_output", usage: "style", jobId: "final_image" }] })])),
+    "job that depends on its own output is not executable"
+  );
+
+  const rejected = executeGenerationPlan({
+    plan: planFixture("plan-rejected", [], []),
+    selectedReferences: [],
+    mode: "execute",
+    provider: new FakeImageProvider(),
+    requestId: "smoke-invalid-plan",
+    runId: "run-invalid-plan",
+    signal: new AbortController().signal,
+    isRunActive: () => true,
+    sendEvent: () => undefined
+  });
+
+  let rejection: unknown;
+  try {
+    await rejected;
+  } catch (error) {
+    rejection = error;
+  }
+
+  expect(rejection instanceof Error && /not valid for execution/u.test(rejection.message), "invalid plan is rejected before execution");
+}
+
+async function smokeCancelledRunEmitsNoFailureEvents(): Promise<void> {
+  const controller = new AbortController();
+  let runActive = true;
+  let providerStarted: (() => void) | undefined;
+  const providerStartedPromise = new Promise<void>((resolveStarted) => {
+    providerStarted = resolveStarted;
+  });
+  const events: AgentServerEvent[] = [];
+  const pending = executeGenerationPlan({
+    plan: planFixture("plan-cancel"),
+    selectedReferences: [],
+    mode: "execute",
+    provider: new BlockingImageProvider(),
+    requestId: "smoke-cancel",
+    runId: "run-cancel",
+    signal: controller.signal,
+    isRunActive: () => runActive,
+    sendEvent: (event) => {
+      if (event.type === "tool_call" && event.phase === "started") {
+        providerStarted?.();
+      }
+
+      events.push(event);
+    }
+  });
+
+  await providerStartedPromise;
+  runActive = false;
+  controller.abort("client_cancelled");
+  const result = await pending;
+  expect(result.status === "cancelled", "cancelled run reports cancelled");
+  expect(!events.some((event) => event.type === "tool_call" && event.phase === "failed"), "no tool failure is reported after the run was cancelled");
+  expect(!events.some((event) => event.type === "job_failed"), "no job failure is reported after the run was cancelled");
+}
+
+// Stays in flight until the run signal aborts, like a provider request that is still running.
+class BlockingImageProvider implements ImageProvider {
+  async generate(_input: ImageProviderInput, signal?: AbortSignal): Promise<ProviderResult> {
+    return waitForAbort(signal);
+  }
+
+  async edit(_input: EditImageProviderInput, signal?: AbortSignal): Promise<ProviderResult> {
+    return waitForAbort(signal);
+  }
+}
+
+function waitForAbort(signal?: AbortSignal): Promise<ProviderResult> {
+  return new Promise((_resolve, reject) => {
+    const abort = (): void => reject(new DOMException("Agent run was cancelled.", "AbortError"));
+    if (signal?.aborted) {
+      abort();
+      return;
+    }
+
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
 class FakeImageProvider implements ImageProvider {
   generateCalls = 0;
   editCalls = 0;
+  private failedGenerateOnce = false;
 
-  constructor(private readonly options: { failGenerate?: boolean } = {}) {}
+  constructor(private readonly options: { failGenerate?: boolean; failFirstGenerateCall?: boolean } = {}) {}
 
   async generate(input: ImageProviderInput): Promise<ProviderResult> {
     this.generateCalls += 1;
     if (this.options.failGenerate) {
       throw new Error("fake text generation failed");
+    }
+    if (this.options.failFirstGenerateCall && !this.failedGenerateOnce) {
+      this.failedGenerateOnce = true;
+      throw new Error("fake partial generation failed");
     }
 
     return providerResult(input.sizeApiValue);
@@ -294,7 +557,45 @@ function providerResult(size: string): ProviderResult {
   };
 }
 
-function planFixture(id = "plan-smoke"): GenerationPlan {
+function planFixture(
+  id = "plan-smoke",
+  jobs: GenerationPlan["jobs"] = [
+    {
+      id: "character_anchor",
+      role: "character_anchor",
+      prompt: "Create one reusable character anchor.",
+      count: 1,
+      references: [],
+      status: "queued",
+      outputs: [],
+      visible: true
+    },
+    {
+      id: "final_scene",
+      role: "final_image",
+      prompt: "Create one final scene with the generated character.",
+      count: 1,
+      references: [
+        {
+          kind: "generated_output",
+          usage: "character",
+          jobId: "character_anchor"
+        }
+      ],
+      status: "queued",
+      outputs: [],
+      visible: true
+    }
+  ],
+  edges: GenerationPlan["edges"] = jobs.some((job) => job.id === "final_scene")
+    ? [
+        {
+          fromJobId: "character_anchor",
+          toJobId: "final_scene"
+        }
+      ]
+    : []
+): GenerationPlan {
   const now = "2026-01-01T00:00:00.000Z";
   return {
     schemaVersion: 1,
@@ -310,40 +611,8 @@ function planFixture(id = "plan-smoke"): GenerationPlan {
       outputFormat: "png",
       count: 1
     },
-    jobs: [
-      {
-        id: "character_anchor",
-        role: "character_anchor",
-        prompt: "Create one reusable character anchor.",
-        count: 1,
-        references: [],
-        status: "queued",
-        outputs: [],
-        visible: true
-      },
-      {
-        id: "final_scene",
-        role: "final_image",
-        prompt: "Create one final scene with the generated character.",
-        count: 1,
-        references: [
-          {
-            kind: "generated_output",
-            usage: "character",
-            jobId: "character_anchor"
-          }
-        ],
-        status: "queued",
-        outputs: [],
-        visible: true
-      }
-    ],
-    edges: [
-      {
-        fromJobId: "character_anchor",
-        toJobId: "final_scene"
-      }
-    ],
+    jobs,
+    edges,
     createdBy: "agent",
     createdAt: now,
     updatedAt: now
@@ -480,6 +749,20 @@ function arbitraryCountPlanFixture(): GenerationPlan {
     createdBy: "agent",
     createdAt: now,
     updatedAt: now
+  };
+}
+
+function jobFixture(overrides: Partial<GenerationPlan["jobs"][number]> = {}): GenerationPlan["jobs"][number] {
+  return {
+    id: "final_image",
+    role: "final_image",
+    prompt: "Create one polished image.",
+    count: 1,
+    references: [],
+    status: "queued",
+    outputs: [],
+    visible: true,
+    ...overrides
   };
 }
 

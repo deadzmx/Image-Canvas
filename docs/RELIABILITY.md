@@ -51,9 +51,31 @@ Agent plans are dependency-aware DAGs. Reliability-sensitive rules:
 
 - Plans must be validated before execution.
 - Dependency source jobs used downstream must have count `1`.
-- Failed jobs can be retried without rerunning successful upstream jobs.
+- Failed jobs can be retried without rerunning successful upstream jobs. Partially successful jobs keep their successful outputs and only request the missing slots on retry.
 - Cancellation should stop in-flight work where possible and leave the plan in an inspectable state.
 - WebSocket events should be stable, typed through `packages/shared`, and safe for reconnect behavior.
+- An active Agent run reconnects after refresh, and a run from a just-closed tab can be reclaimed from local recovery storage while the server-side disconnect grace is valid.
+- Pagehide saves must persist the latest canvas and conversation best-effort; conversation and active-run recovery state are kept locally so a fast close/reopen does not lose the last streamed messages.
+- Agent transcript saves use a monotonic revision for optimistic concurrency. Context-only WebSocket writes must not bump the transcript revision, and transcript writes must not overwrite `context_json`. A stale revision returns `409 agent_conversation_conflict` and the client offers load-latest or explicit local overwrite.
+- Gallery and Agent conversation history lists are keyset-paginated with an `id` tiebreaker; list endpoints return `nextCursor`, `hasMore`, and Gallery also returns `total`.
+
+## Project Draft Recovery
+
+- The editor writes a filtered tldraw snapshot to a separate IndexedDB recovery draft during autosave, on pagehide, and when the document becomes hidden.
+- Drafts are valid for 7 days and are restored automatically only when their `baseUpdatedAt` exactly matches the current server revision. A mismatch must show an explicit restore/discard choice.
+- A successful project save deletes only drafts written at or before the saved snapshot; a newer pagehide draft is kept.
+- IndexedDB failures are best effort and must never block editing or server autosave.
+
+## Gallery Content Management
+
+- Gallery filters, favorites, tags, collections, and sorting are server-side and must compose with keyset pagination.
+- Agent image batches are identified by `agent_plan_id`; older records without batch metadata use an opt-in minute approximation for the Gallery "合并同批次" view.
+- Deleting a Gallery item moves it to the 30-day trash by default. Hard deletion is explicit and must call the existing output deletion path so empty generation records and references are cleaned up.
+- "Empty trash" is an explicit destructive action and permanently deletes all trashed outputs in bounded batches; asset files remain on disk.
+- Trash purge runs in bounded batches and must never delete assets that are still represented in a canvas snapshot.
+- Permanent deletion from the client checks whether the asset is still used by a canvas image and blocks the operation with a clear warning.
+- Tags and collections are normalized tables; do not store unbounded tag lists in a single generation JSON field.
+- Batch favorite/tag/collection updates are limited to the existing Gallery batch cap.
 
 ## Cloud Backup
 

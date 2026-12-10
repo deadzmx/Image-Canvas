@@ -21,23 +21,32 @@ const ZIP_FLAG_UTF8 = 0x0800;
 const ZIP_FLAGS = ZIP_FLAG_DATA_DESCRIPTOR | ZIP_FLAG_UTF8;
 const ZIP_METHOD_STORE = 0;
 const ZIP_VERSION_NEEDED = 20;
+// Unix external attributes: regular file with 0644 permissions (type bits in the high 16 bits).
+const ZIP_UNIX_EXTERNAL_ATTRIBUTES = (0o100644 << 16) >>> 0;
 const MAX_ZIP_UINT32 = 0xffffffff;
 const MAX_ZIP_ENTRIES = 0xffff;
 const CRC_TABLE = createCrcTable();
+
+export class ZipExportTooLargeError extends Error {
+  constructor(message = "ZIP export is too large.") {
+    super(message);
+    this.name = "ZipExportTooLargeError";
+  }
+}
 
 export async function prepareZipFiles(files: ZipFileInput[]): Promise<PreparedZipFile[]> {
   if (files.length > MAX_ZIP_ENTRIES) {
     throw new Error("Too many files for ZIP export.");
   }
 
-  return Promise.all(
+  const prepared = await Promise.all(
     files.map(async (file) => {
       const fileStat = await stat(file.filePath);
       if (!fileStat.isFile()) {
         throw new Error("ZIP export entry is not a file.");
       }
       if (fileStat.size > MAX_ZIP_UINT32) {
-        throw new Error("ZIP export entry is too large.");
+        throw new ZipExportTooLargeError("ZIP export entry is too large.");
       }
 
       const nameBytes = Buffer.from(file.name, "utf8");
@@ -59,6 +68,13 @@ export async function prepareZipFiles(files: ZipFileInput[]): Promise<PreparedZi
       };
     })
   );
+
+  const totalSize = prepared.reduce((total, file) => total + file.size + file.nameBytes.byteLength + 64, 22);
+  if (totalSize > MAX_ZIP_UINT32) {
+    throw new ZipExportTooLargeError();
+  }
+
+  return prepared;
 }
 
 export function createZipStream(files: PreparedZipFile[]): ReadableStream<Uint8Array> {
@@ -169,7 +185,7 @@ function createCentralDirectoryHeader(file: PreparedZipFile): Buffer {
   buffer.writeUInt16LE(0, 32);
   buffer.writeUInt16LE(0, 34);
   buffer.writeUInt16LE(0, 36);
-  buffer.writeUInt32LE(0, 38);
+  buffer.writeUInt32LE(ZIP_UNIX_EXTERNAL_ATTRIBUTES, 38);
   buffer.writeUInt32LE(file.localHeaderOffset, 42);
   file.nameBytes.copy(buffer, 46);
   return buffer;
@@ -177,7 +193,7 @@ function createCentralDirectoryHeader(file: PreparedZipFile): Buffer {
 
 function createEndOfCentralDirectory(entryCount: number, centralDirectorySize: number, centralDirectoryOffset: number): Buffer {
   if (centralDirectorySize > MAX_ZIP_UINT32 || centralDirectoryOffset > MAX_ZIP_UINT32) {
-    throw new Error("ZIP export is too large.");
+    throw new ZipExportTooLargeError();
   }
 
   const buffer = Buffer.alloc(22);

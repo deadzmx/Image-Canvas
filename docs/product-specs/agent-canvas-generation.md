@@ -15,7 +15,7 @@ Turn a creator request into an inspectable multi-image generation plan, then exe
 
 - The plan is only a plan until the user confirms execution.
 - Total generated images across all jobs must be 16 or fewer.
-- Each job may use at most 3 resolved reference images.
+- Each job may use at most 11 resolved reference images.
 - A generated output used as a downstream dependency must come from a source job with count `1`.
 - Generated anchors are visible canvas images and count against the image cap.
 - If `supportsVision` is false, selected images are handles and summaries only. Do not claim to inspect image contents.
