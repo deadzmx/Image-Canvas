@@ -9,7 +9,7 @@ import {
   Terminal
 } from "lucide-react";
 import type { AuthStatusResponse } from "@gpt-image-canvas/shared";
-import productPreviewUrl from "../../../../../docs/assets/app-preview.png";
+import productPreviewUrl from "../../../../../docs/assets/app-preview.webp";
 import { useI18n } from "../../shared/i18n";
 
 interface HomePageProps {

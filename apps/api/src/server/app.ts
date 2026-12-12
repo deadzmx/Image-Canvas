@@ -1,6 +1,7 @@
 import { relative } from "node:path";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
+import { compress } from "hono/compress";
 import { WebSocketServer } from "ws";
 import { runtimePaths } from "../infrastructure/runtime.js";
 import { errorResponse } from "./http/errors.js";
@@ -37,6 +38,13 @@ export function createApp(): Hono {
   });
 
   app.use("*", originGuard);
+  app.use("*", async (c, next) => {
+    await next();
+    if (c.res.status === 200 && c.req.path.startsWith("/assets/")) {
+      c.header("Cache-Control", "public, max-age=31536000, immutable");
+    }
+  });
+  app.use("*", compress());
 
   registerCoreRoutes(app);
   registerAuthRoutes(app);

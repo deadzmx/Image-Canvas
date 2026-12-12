@@ -9257,12 +9257,9 @@ export function App() {
         </button>
         <div className="border-b border-neutral-200 px-4 py-2.5">
           <div className="flex items-start justify-between gap-3">
-            <div className="brand-lockup">
-              <BrandMark />
-              <div className="min-w-0">
-                <BrandName />
-                <p className="brand-tagline">{t("appTagline")}</p>
-              </div>
+            <div className="ai-panel-heading">
+              <strong>{t("generationPanelHeading")}</strong>
+              <span>{t("generationPanelSubheading")}</span>
             </div>
             <div className="flex shrink-0 items-center gap-2">
               <ProviderStatusPopover

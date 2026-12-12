@@ -1,65 +1,39 @@
 {
-  "builtAt": "2026-06-06T11:20:00.884Z",
-  "sourceDir": "E:\\image-garllery-wesite\\meigen_export_merged_20260606",
+  "builtAt": "2026-07-17T14:06:08.953Z",
+  "sourceDir": "E:\\image-garllery-wesite\\meigen_export_merged_20260717",
   "rawBase": "https://raw.githubusercontent.com/mrslimslim/awesome-prompt/main",
   "quality": 76,
   "maxDimension": 1280,
-  "promptCount": 3441,
-  "imagePromptCount": 3302,
-  "videoPromptCount": 139,
-  "assetCount": 6116,
-  "compression": {
-    "completed": 6116,
-    "failed": 0,
-    "skipped": 6116,
-    "sourceBytes": 1973713418,
-    "outputBytes": 555402916,
-    "savedBytes": 1418310502,
-    "outputRatio": 0.2814
+  "promptCount": 7459,
+  "imagePromptCount": 7459,
+  "videoPromptCount": 0,
+  "assetCount": 11950,
+  "filter": {
+    "mediaTypes": [
+      "image"
+    ],
+    "promptReady": true,
+    "excludedVideoPromptCount": 536,
+    "excludedVideoAssetCount": 536,
+    "excludedMissingPromptCount": 174,
+    "excludedMissingPromptAssetCount": 572,
+    "excludedDraftPromptCount": 534,
+    "excludedDraftAssetCount": 903,
+    "filteredAt": "2026-12-12T12:07:08.823633Z"
+  },
+  "upstream": {
+    "promptCount": 8703,
+    "imagePromptCount": 8167,
+    "videoPromptCount": 536,
+    "assetCount": 13961
   },
   "sourceSummary": {
-    "scrapedAt": "2026-06-06T11:14:18.094Z",
+    "scrapedAt": "2026-07-17T13:57:00.664Z",
     "siteUrl": "https://www.meigen.ai/",
-    "browserScrollLatestCount": 2733,
-    "imagePromptCount": 3302,
-    "videoPromptCount": 139,
-    "allPromptCount": 3441,
-    "assetTaskCount": 6116,
-    "downloadSummary": {
-      "completed": 5200,
-      "downloaded": 560,
-      "skipped": 4640,
-      "failed": 0,
-      "bytes": 900455460,
-      "failures": []
-    },
-    "files": {
-      "imageJsonPath": "E:\\image-garllery-wesite\\meigen_export_merged_20260606\\prompts-images.json",
-      "videoJsonPath": "E:\\image-garllery-wesite\\meigen_export_merged_20260606\\prompts-videos.json",
-      "allJsonPath": "E:\\image-garllery-wesite\\meigen_export_merged_20260606\\prompts-all.json",
-      "csvPath": "E:\\image-garllery-wesite\\meigen_export_merged_20260606\\prompts-all.csv",
-      "imageDir": "E:\\image-garllery-wesite\\meigen_export_merged_20260606\\images",
-      "videoThumbDir": "E:\\image-garllery-wesite\\meigen_export_merged_20260606\\video-thumbnails"
-    },
-    "mergedArchive": {
-      "mergedAt": "2026-06-06T11:19:53.072Z",
-      "previousBuiltAt": "2026-05-29T13:26:25.495Z",
-      "previousPromptCount": 3075,
-      "currentScrapedPromptCount": 2924,
-      "currentDisplayablePromptCount": 2922,
-      "noAssetPromptCount": 2,
-      "noAssetPromptIds": [
-        "community_4ebcc069-0488-44ce-9f16-6dc04ab0bb9b",
-        "community_a1200362-fae9-46e0-b2ed-382c9fa517ff"
-      ],
-      "overlapPromptCount": 2556,
-      "addedPromptCount": 366,
-      "addedImagePromptCount": 362,
-      "addedVideoPromptCount": 4,
-      "carriedOverPromptCount": 519,
-      "carriedOverImagePromptCount": 519,
-      "carriedOverVideoPromptCount": 0
-    }
+    "imagePromptCount": 7459,
+    "videoPromptCount": 0,
+    "allPromptCount": 7459,
+    "assetTaskCount": 11950
   },
-  "dataSha256": "3e7c9b1105b5ef3bb867246d03a9c672e116ccf08ba4a69d567d654408a60941"
+  "dataSha256": "b7510f7e8d3bf617b41e2a8f0fae3eaab4a995064c65404dd031e60ec9252d48"
 }

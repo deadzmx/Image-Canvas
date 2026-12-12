@@ -78,7 +78,6 @@ export function AgentSkillDialog({ onClose }: AgentSkillDialogProps) {
   const [isImporting, setIsImporting] = useState(false);
   const listRequestRef = useRef(0);
   const detailRequestRef = useRef(0);
-  const didInitialLoadRef = useRef(false);
 
   const selectedFile = useMemo(
     () => form.files.find((file) => file.path === form.selectedFilePath) ?? form.files[0],
@@ -147,10 +146,6 @@ export function AgentSkillDialog({ onClose }: AgentSkillDialogProps) {
   );
 
   useEffect(() => {
-    if (didInitialLoadRef.current) {
-      return;
-    }
-    didInitialLoadRef.current = true;
     let isActive = true;
 
     async function loadInitialSkills(): Promise<void> {

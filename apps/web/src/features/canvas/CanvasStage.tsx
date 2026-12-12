@@ -184,6 +184,72 @@ function CanvasThemeSync({ onChange }: { onChange: (isDarkMode: boolean) => void
   return null;
 }
 
+/**
+ * Tldraw can leave menu tooltips behind the open popover. Place the tooltip
+ * directly below the hovered item, centred and clear of the viewport edge.
+ */
+function CanvasTooltipPositioner() {
+  useEffect(() => {
+    let timers: number[] = [];
+
+    const adjust = (): void => {
+      const popover = document.querySelector<HTMLElement>(".tlui-popover__content");
+      const tooltip = document.querySelector<HTMLElement>(".tlui-tooltip");
+      const wrapper = tooltip?.closest<HTMLElement>("[data-radix-popper-content-wrapper]");
+      const hovered = popover?.querySelector<HTMLElement>("button:hover");
+      if (!popover || !tooltip || !wrapper || !hovered) return;
+
+      wrapper.style.translate = "";
+      const tooltipRect = tooltip.getBoundingClientRect();
+      const hoveredRect = hovered.getBoundingClientRect();
+      const viewportWidth = window.innerWidth;
+      const viewportHeight = window.innerHeight;
+      const gap = 8;
+      const targetX = Math.max(
+        gap,
+        Math.min(
+          viewportWidth - tooltipRect.width - gap,
+          hoveredRect.left + hoveredRect.width / 2 - tooltipRect.width / 2
+        )
+      );
+      const belowY = hoveredRect.bottom + gap;
+      const aboveY = hoveredRect.top - gap - tooltipRect.height;
+      const targetY = belowY + tooltipRect.height <= viewportHeight - gap
+        ? belowY
+        : Math.max(gap, aboveY);
+
+      wrapper.style.translate = `${targetX - tooltipRect.left}px ${targetY - tooltipRect.top}px`;
+    };
+
+    const schedule = (): void => {
+      if (!document.querySelector(".tlui-popover__content")) return;
+      for (const timer of timers) window.clearTimeout(timer);
+      timers = [0, 250, 800, 1100].map((delay) => window.setTimeout(adjust, delay));
+    };
+
+    const handlePointerOver = (event: PointerEvent): void => {
+      const target = event.target;
+      if (target instanceof Element && target.closest(".tlui-popover__content")) {
+        schedule();
+      }
+    };
+
+    document.addEventListener("pointerover", handlePointerOver, true);
+    window.addEventListener("resize", schedule);
+    window.addEventListener("scroll", schedule, true);
+    schedule();
+
+    return () => {
+      for (const timer of timers) window.clearTimeout(timer);
+      document.removeEventListener("pointerover", handlePointerOver, true);
+      window.removeEventListener("resize", schedule);
+      window.removeEventListener("scroll", schedule, true);
+    };
+  }, []);
+
+  return null;
+}
+
 interface CanvasResolutionBadgeTarget {
   localAssetId?: string;
   fallbackSize: ImageSize;
@@ -694,6 +760,7 @@ function CanvasStage({
         InFrontOfTheCanvas: () => (
           <>
             <CanvasThemeSync onChange={onDarkModeChange} />
+            <CanvasTooltipPositioner />
             <CanvasResolutionBadgeOverlay />
             <CanvasImageOpenOverlay />
           </>

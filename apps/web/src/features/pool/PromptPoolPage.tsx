@@ -53,7 +53,6 @@ type PromptPoolColumnItem = {
 const INITIAL_VISIBLE_COUNT = 72;
 const LOAD_MORE_COUNT = 72;
 const AUTO_LOAD_SCROLL_THRESHOLD = 720;
-const PRIORITY_IMAGE_COUNT = 24;
 
 // Load failures are stored as lazy text so they follow language changes; the
 // prompt pool itself is not refetched when the locale changes.
@@ -65,14 +64,59 @@ class PoolRequestError extends Error {
   }
 }
 
+interface PromptPoolUrlState {
+  query: string;
+  mediaFilter: PromptPoolMediaFilter;
+  modelFilter: string;
+  sortMode: PromptPoolSortMode;
+}
+
+function readPromptPoolUrlState(): PromptPoolUrlState {
+  if (typeof window === "undefined") {
+    return { query: "", mediaFilter: "all", modelFilter: "all", sortMode: "latest" };
+  }
+
+  const params = new URLSearchParams(window.location.search);
+  const media = params.get("media");
+  const sort = params.get("sort");
+  return {
+    query: params.get("q") ?? "",
+    mediaFilter: media === "image" || media === "video" ? media : "all",
+    modelFilter: params.get("model") ?? "all",
+    sortMode: sort === "popular" || sort === "ready" ? sort : "latest"
+  };
+}
+
+function writePromptPoolUrlState(state: PromptPoolUrlState): void {
+  if (typeof window === "undefined") return;
+  const params = new URLSearchParams(window.location.search);
+  const setOrDelete = (key: string, value: string | null): void => {
+    if (value) params.set(key, value);
+    else params.delete(key);
+  };
+
+  setOrDelete("q", state.query.trim() || null);
+  setOrDelete("media", state.mediaFilter !== "all" ? state.mediaFilter : null);
+  setOrDelete("model", state.modelFilter !== "all" ? state.modelFilter : null);
+  setOrDelete("sort", state.sortMode !== "latest" ? state.sortMode : null);
+
+  const query = params.toString();
+  const next = `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`;
+  const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  if (next !== current) {
+    window.history.replaceState(window.history.state, "", next);
+  }
+}
+
 export function PromptPoolPage({ onUsePrompt }: PromptPoolPageProps) {
   const { locale, t } = useI18n();
+  const [initialUrlState] = useState(readPromptPoolUrlState);
   const [items, setItems] = useState<PromptPoolItem[]>([]);
   const [summary, setSummary] = useState<PromptPoolResponse["summary"] | null>(null);
-  const [query, setQuery] = useState("");
-  const [mediaFilter, setMediaFilter] = useState<PromptPoolMediaFilter>("all");
-  const [modelFilter, setModelFilter] = useState("all");
-  const [sortMode, setSortMode] = useState<PromptPoolSortMode>("latest");
+  const [query, setQuery] = useState(initialUrlState.query);
+  const [mediaFilter, setMediaFilter] = useState<PromptPoolMediaFilter>(initialUrlState.mediaFilter);
+  const [modelFilter, setModelFilter] = useState(initialUrlState.modelFilter);
+  const [sortMode, setSortMode] = useState<PromptPoolSortMode>(initialUrlState.sortMode);
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_COUNT);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<PoolErrorMessage | null>(null);
@@ -175,6 +219,25 @@ export function PromptPoolPage({ onUsePrompt }: PromptPoolPageProps) {
   }, [deferredQuery, mediaFilter, modelFilter, sortMode]);
 
   useEffect(() => {
+    writePromptPoolUrlState({ query, mediaFilter, modelFilter, sortMode });
+  }, [mediaFilter, modelFilter, query, sortMode]);
+
+  useEffect(() => {
+    const handlePopState = (): void => {
+      const next = readPromptPoolUrlState();
+      setQuery(next.query);
+      setMediaFilter(next.mediaFilter);
+      setModelFilter(next.modelFilter);
+      setSortMode(next.sortMode);
+    };
+
+    window.addEventListener("popstate", handlePopState);
+    return () => {
+      window.removeEventListener("popstate", handlePopState);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!selectedItem) {
       return;
     }
@@ -199,12 +262,24 @@ export function PromptPoolPage({ onUsePrompt }: PromptPoolPageProps) {
   }, [selectedItem]);
 
   const modelOptions = useMemo(() => modelFilterOptions(items), [items]);
+  const hasVideoItems = useMemo(() => items.some((item) => item.mediaType === "video"), [items]);
+  const effectiveMediaFilter = hasVideoItems ? mediaFilter : "all";
   const filteredItems = useMemo(
-    () => filterPromptPoolItems(items, deferredQuery, mediaFilter, modelFilter, sortMode),
-    [deferredQuery, items, mediaFilter, modelFilter, sortMode]
+    () => filterPromptPoolItems(items, deferredQuery, effectiveMediaFilter, modelFilter, sortMode),
+    [deferredQuery, effectiveMediaFilter, items, modelFilter, sortMode]
   );
   const visibleItems = useMemo(() => filteredItems.slice(0, visibleCount), [filteredItems, visibleCount]);
-  const visibleColumns = useMemo(() => distributePromptPoolItems(visibleItems, columnCount), [columnCount, visibleItems]);
+
+  useEffect(() => {
+    if (!isLoading && !hasVideoItems && mediaFilter !== "all") {
+      setMediaFilter("all");
+    }
+  }, [hasVideoItems, isLoading, mediaFilter]);
+  const priorityImageCount = Math.max(4, columnCount * 3);
+  const visibleColumns = useMemo(
+    () => distributePromptPoolItems(visibleItems, columnCount, priorityImageCount),
+    [columnCount, priorityImageCount, visibleItems]
+  );
   const hasMoreItems = visibleCount < filteredItems.length;
   const favoriteBySourceId = useMemo(() => new Map(favoriteItems.map((favorite) => [favorite.sourceId, favorite])), [favoriteItems]);
   const favoritePopoverItem = favoritePopoverSourceId ? items.find((item) => item.id === favoritePopoverSourceId) ?? null : null;
@@ -434,22 +509,24 @@ export function PromptPoolPage({ onUsePrompt }: PromptPoolPageProps) {
           </div>
         </header>
 
-        <section className="pool-toolbar" aria-label={t("poolFiltersLabel")}>
-          <div className="pool-segmented" data-testid="pool-media-filter" role="group" aria-label={t("poolMediaLabel")}>
-            {(["all", "image", "video"] as const).map((value) => (
-              <button
-                aria-pressed={mediaFilter === value}
-                className="pool-segmented__button"
-                data-active={mediaFilter === value}
-                key={value}
-                type="button"
-                onClick={() => setMediaFilter(value)}
-              >
-                {value === "all" ? <Images className="size-4" aria-hidden="true" /> : value === "image" ? <ImageIcon className="size-4" aria-hidden="true" /> : <Video className="size-4" aria-hidden="true" />}
-                {mediaFilterLabel(value, t)}
-              </button>
-            ))}
-          </div>
+        <section className="pool-toolbar" data-media-filter={hasVideoItems ? "visible" : "hidden"} aria-label={t("poolFiltersLabel")}>
+          {hasVideoItems ? (
+            <div className="pool-segmented" data-testid="pool-media-filter" role="group" aria-label={t("poolMediaLabel")}>
+              {(["all", "image", "video"] as const).map((value) => (
+                <button
+                  aria-pressed={mediaFilter === value}
+                  className="pool-segmented__button"
+                  data-active={mediaFilter === value}
+                  key={value}
+                  type="button"
+                  onClick={() => setMediaFilter(value)}
+                >
+                  {value === "all" ? <Images className="size-4" aria-hidden="true" /> : value === "image" ? <ImageIcon className="size-4" aria-hidden="true" /> : <Video className="size-4" aria-hidden="true" />}
+                  {mediaFilterLabel(value, t)}
+                </button>
+              ))}
+            </div>
+          ) : null}
 
           <label className="pool-select-field">
             <span>{t("poolModelLabel")}</span>
@@ -497,7 +574,6 @@ export function PromptPoolPage({ onUsePrompt }: PromptPoolPageProps) {
         ) : null}
 
         <div className="pool-result-strip" aria-live="polite">
-          <span>{t("poolShowingCount", { visible: visibleItems.length, total: filteredItems.length })}</span>
           <span>{t("poolReadyCount", { count: filteredItems.filter((item) => item.promptReady).length })}</span>
         </div>
 
@@ -610,6 +686,7 @@ function PromptPoolCard({
   onUseFailed: () => void;
 }) {
   const { t } = useI18n();
+  const [imageState, setImageState] = useState<"loading" | "loaded" | "error">("loading");
   const excerpt = promptExcerpt(item.prompt);
 
   return (
@@ -617,25 +694,39 @@ function PromptPoolCard({
       <div className="pool-card__media">
         <button
           aria-label={t("poolActionOpenDetail", { excerpt })}
+          aria-busy={imageState === "loading"}
           className="pool-card__image-button"
+          data-image-state={imageState}
           style={promptPoolImageRatioStyle(item)}
           type="button"
           onClick={onOpen}
         >
-          <img
-            alt={item.title}
-            className="pool-card__image"
-            decoding={priority ? "sync" : "async"}
-            height={item.imageHeight}
-            loading={priority ? "eager" : "lazy"}
-            referrerPolicy="no-referrer"
-            src={item.assetUrl}
-            width={item.imageWidth}
-          />
-          <span className="pool-card__media-type">
-            {item.mediaType === "video" ? <Video className="size-3.5" aria-hidden="true" /> : <ImageIcon className="size-3.5" aria-hidden="true" />}
-            {mediaFilterLabel(item.mediaType, t)}
-          </span>
+          {imageState === "error" ? (
+            <span className="pool-card__image-fallback">
+              <ImageIcon className="size-6" aria-hidden="true" />
+              <span>{t("poolImageUnavailable")}</span>
+            </span>
+          ) : (
+            <img
+              alt={item.title}
+              className="pool-card__image"
+              decoding="async"
+              height={item.imageHeight}
+              loading={priority ? "eager" : "lazy"}
+              referrerPolicy="no-referrer"
+              src={item.assetUrl}
+              width={item.imageWidth}
+              onError={() => setImageState("error")}
+              onLoad={() => setImageState("loaded")}
+            />
+          )}
+          {imageState === "loading" ? <span className="pool-card__image-skeleton" aria-hidden="true" /> : null}
+          {item.mediaType === "video" ? (
+            <span className="pool-card__media-type">
+              <Video className="size-3.5" aria-hidden="true" />
+              {mediaFilterLabel(item.mediaType, t)}
+            </span>
+          ) : null}
           {item.imageCount > 1 ? <span className="pool-card__stack">+{item.imageCount - 1}</span> : null}
         </button>
         <button
@@ -1031,10 +1122,10 @@ function promptPoolColumnCountForWidth(width: number): number {
     return 3;
   }
 
-  return 6;
+  return 4;
 }
 
-function distributePromptPoolItems(items: PromptPoolItem[], columnCount: number): PromptPoolColumnItem[][] {
+function distributePromptPoolItems(items: PromptPoolItem[], columnCount: number, priorityCount: number): PromptPoolColumnItem[][] {
   const safeColumnCount = Math.max(1, columnCount);
   const columns = Array.from({ length: safeColumnCount }, () => ({
     items: [] as PromptPoolColumnItem[],
@@ -1047,7 +1138,7 @@ function distributePromptPoolItems(items: PromptPoolItem[], columnCount: number)
     );
     shortestColumn.items.push({
       item,
-      priority: index < PRIORITY_IMAGE_COUNT
+      priority: index < priorityCount
     });
     shortestColumn.heightScore += estimatePromptPoolCardHeight(item);
   });

@@ -105,21 +105,70 @@ function readMergeBatchesPreference(): boolean {
   }
 }
 
+interface GalleryUrlState {
+  query: string;
+  favoritesOnly: boolean;
+  activeTag: string;
+  activeCollectionId: string;
+  sortOrder: "newest" | "oldest";
+  viewMode: "library" | "trash";
+}
+
+function readGalleryUrlState(): GalleryUrlState {
+  if (typeof window === "undefined") {
+    return { query: "", favoritesOnly: false, activeTag: "", activeCollectionId: "", sortOrder: "newest", viewMode: "library" };
+  }
+
+  const params = new URLSearchParams(window.location.search);
+  return {
+    query: params.get("q") ?? "",
+    favoritesOnly: params.get("favorite") === "1",
+    activeTag: params.get("tag") ?? "",
+    activeCollectionId: params.get("collection") ?? "",
+    sortOrder: params.get("sort") === "oldest" ? "oldest" : "newest",
+    viewMode: params.get("view") === "trash" ? "trash" : "library"
+  };
+}
+
+function writeGalleryUrlState(state: GalleryUrlState): void {
+  if (typeof window === "undefined") return;
+  const params = new URLSearchParams(window.location.search);
+  const setOrDelete = (key: string, value: string | null): void => {
+    if (value) params.set(key, value);
+    else params.delete(key);
+  };
+
+  setOrDelete("q", state.query.trim() || null);
+  setOrDelete("favorite", state.favoritesOnly ? "1" : null);
+  setOrDelete("tag", state.activeTag || null);
+  setOrDelete("collection", state.activeCollectionId || null);
+  setOrDelete("sort", state.sortOrder === "oldest" ? "oldest" : null);
+  setOrDelete("view", state.viewMode === "trash" ? "trash" : null);
+
+  const query = params.toString();
+  const next = `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`;
+  const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  if (next !== current) {
+    window.history.replaceState(window.history.state, "", next);
+  }
+}
+
 export function GalleryPage({ onDeleted, onReuse, isAssetInUse }: GalleryPageProps) {
   const { formatDateTime, locale, t } = useI18n();
+  const [initialUrlState] = useState(readGalleryUrlState);
   const [items, setItems] = useState<GalleryImageItem[]>([]);
-  const [query, setQuery] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [query, setQuery] = useState(initialUrlState.query);
+  const [debouncedQuery, setDebouncedQuery] = useState(initialUrlState.query);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [total, setTotal] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
-  const [favoritesOnly, setFavoritesOnly] = useState(false);
-  const [activeTag, setActiveTag] = useState("");
-  const [activeCollectionId, setActiveCollectionId] = useState("");
-  const [sortOrder, setSortOrder] = useState<"newest" | "oldest">("newest");
-  const [viewMode, setViewMode] = useState<"library" | "trash">("library");
+  const [favoritesOnly, setFavoritesOnly] = useState(initialUrlState.favoritesOnly);
+  const [activeTag, setActiveTag] = useState(initialUrlState.activeTag);
+  const [activeCollectionId, setActiveCollectionId] = useState(initialUrlState.activeCollectionId);
+  const [sortOrder, setSortOrder] = useState<"newest" | "oldest">(initialUrlState.sortOrder);
+  const [viewMode, setViewMode] = useState<"library" | "trash">(initialUrlState.viewMode);
   const [mergeBatches, setMergeBatches] = useState<boolean>(readMergeBatchesPreference);
   const [collections, setCollections] = useState<GalleryCollection[]>([]);
   const [tags, setTags] = useState<GalleryTag[]>([]);
@@ -164,6 +213,28 @@ export function GalleryPage({ onDeleted, onReuse, isAssetInUse }: GalleryPagePro
       window.clearTimeout(timer);
     };
   }, [query]);
+
+  useEffect(() => {
+    writeGalleryUrlState({ query, favoritesOnly, activeTag, activeCollectionId, sortOrder, viewMode });
+  }, [activeCollectionId, activeTag, favoritesOnly, query, sortOrder, viewMode]);
+
+  useEffect(() => {
+    const handlePopState = (): void => {
+      const next = readGalleryUrlState();
+      setQuery(next.query);
+      setDebouncedQuery(next.query.trim());
+      setFavoritesOnly(next.favoritesOnly);
+      setActiveTag(next.activeTag);
+      setActiveCollectionId(next.activeCollectionId);
+      setSortOrder(next.sortOrder);
+      setViewMode(next.viewMode);
+    };
+
+    window.addEventListener("popstate", handlePopState);
+    return () => {
+      window.removeEventListener("popstate", handlePopState);
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -1530,6 +1601,7 @@ function GalleryBatchCard({
             >
               <img
                 alt={item.prompt}
+                decoding="async"
                 height={item.asset.height}
                 loading="lazy"
                 src={assetPreviewUrl(item.asset.id, 256)}
@@ -1672,6 +1744,7 @@ function GalleryBatchDialog({
                 >
                   <img
                     alt={item.prompt}
+                    decoding="async"
                     height={item.asset.height}
                     loading="lazy"
                     src={assetPreviewUrl(item.asset.id, 256)}
@@ -1784,6 +1857,7 @@ function GalleryTrashCard({
         <img
           alt={item.prompt}
           className="gallery-card__image"
+          decoding="async"
           height={item.asset.height}
           loading="lazy"
           src={assetPreviewUrl(item.asset.id, 512)}
@@ -2106,6 +2180,7 @@ function FeaturedGalleryItem({
           <img
             alt={item.prompt}
             className="gallery-feature__image"
+            decoding="async"
             height={item.asset.height}
             src={assetPreviewUrl(item.asset.id, 1024)}
             width={item.asset.width}
@@ -2192,6 +2267,7 @@ function GalleryCard({
           <img
             alt={item.prompt}
             className="gallery-card__image"
+            decoding="async"
             height={item.asset.height}
             loading="lazy"
             src={assetPreviewUrl(item.asset.id, 512)}
